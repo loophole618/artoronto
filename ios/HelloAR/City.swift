@@ -11,6 +11,9 @@ struct CityLot {
     let rings: [[SIMD2<Float>]]
     let point: SIMD2<Float>
     var address = ""
+    /// The first address on its own (no "+2"), for the front face, and where the City puts it.
+    var street = ""
+    var addressPoint: SIMD2<Float>?
     var zone = ""
     var zoneText = ""
     var height: Float?
@@ -220,6 +223,8 @@ enum CityData {
                 .sorted { ($0.land ? 0 : 1, $0.num) < ($1.land ? 0 : 1, $1.num) }
             if let first = here.first {
                 lot.address = first.name + (here.count > 1 ? " +\(here.count - 1)" : "")
+                lot.street = first.name
+                lot.addressPoint = first.p
             }
             lots.append(lot)
         }
@@ -446,6 +451,70 @@ enum CityModel {
                 e.components.set(ModelSortGroupComponent(group: sort, order: order))
                 root.addChild(e)
             }
+        }
+        return root
+    }
+
+    /// Each addressed lot's address, standing on its front face. Toronto's parcel fabric has no
+    /// road parcels, so an edge with no lot just outside it faces a street or lane; of those, the
+    /// front is the one nearest the lot's address point (the City places those at the front).
+    static func addressFaces(_ lots: [CityLot]) -> Entity {
+        let root = Entity()
+        var white = UnlitMaterial(color: .white)
+        white.blending = .transparent(opacity: .init(floatLiteral: 0.92))
+        let boxes = lots.map { lot -> (SIMD2<Float>, SIMD2<Float>) in
+            let pts = lot.rings.flatMap { $0 }
+            return (pts.reduce(SIMD2<Float>(repeating: .infinity)) { simd_min($0, $1) },
+                    pts.reduce(SIMD2<Float>(repeating: -.infinity)) { simd_max($0, $1) })
+        }
+        func inAnotherLot(_ q: SIMD2<Float>, _ k: Int) -> Bool {
+            for (j, lot) in lots.enumerated() where j != k {
+                let (lo, hi) = boxes[j]
+                if q.x < lo.x || q.y < lo.y || q.x > hi.x || q.y > hi.y { continue }
+                if lot.rings.contains(where: { Geo.contains($0, q) }) { return true }
+            }
+            return false
+        }
+        func distance(_ q: SIMD2<Float>, _ a: SIMD2<Float>, _ b: SIMD2<Float>) -> Float {
+            let e = b - a
+            let t = max(0, min(1, simd_dot(q - a, e) / max(simd_dot(e, e), 1e-6)))
+            return simd_distance(q, a + e * t)
+        }
+        for (k, lot) in lots.enumerated() {
+            guard !lot.street.isEmpty,
+                  let ring = lot.rings.max(by: { Geo.area($0) < Geo.area($1) }).map(Geo.clean), ring.count >= 3 else { continue }
+            let ccw = Geo.signedArea(ring) > 0
+            var edges: [(a: SIMD2<Float>, b: SIMD2<Float>, out: SIMD2<Float>, open: Bool)] = []
+            for i in ring.indices {
+                let a = ring[i], b = ring[(i + 1) % ring.count], e = b - a
+                guard simd_length(e) > 2 else { continue }
+                let out = simd_normalize(ccw ? SIMD2(e.y, -e.x) : SIMD2(-e.y, e.x))
+                edges.append((a, b, out, !inAnotherLot((a + b) / 2 + out * 1.5, k)))
+            }
+            let open = edges.filter { $0.open }
+            let pool = open.isEmpty ? edges : open
+            let front: (a: SIMD2<Float>, b: SIMD2<Float>, out: SIMD2<Float>, open: Bool)?
+            if let q = lot.addressPoint {
+                front = pool.min { distance(q, $0.a, $0.b) < distance(q, $1.a, $1.b) }
+            } else {
+                front = pool.max { simd_distance($0.a, $0.b) < simd_distance($1.a, $1.b) }
+            }
+            guard let f = front else { continue }
+
+            let mesh = MeshResource.generateText(lot.street, extrusionDepth: 0.01,
+                                                 font: .systemFont(ofSize: 0.5, weight: .bold),
+                                                 containerFrame: .zero, alignment: .center, lineBreakMode: .byTruncatingTail)
+            let text = ModelEntity(mesh: mesh, materials: [white])
+            text.position = -mesh.bounds.center
+            let holder = Entity()
+            holder.addChild(text)
+            let width = simd_distance(f.a, f.b)
+            let h = lot.height ?? 0.3
+            let n = SIMD3<Float>(f.out.x, 0, -f.out.y)
+            holder.position = p3((f.a + f.b) / 2 + f.out * 0.08, h > 2 ? min(h * 0.5, 3.5) : 0.9)
+            holder.orientation = simd_quatf(angle: atan2(n.x, n.z), axis: SIMD3(0, 1, 0))
+            holder.scale = SIMD3(repeating: min(1, 0.85 * width / max(mesh.bounds.extents.x, 0.01)))
+            root.addChild(holder)
         }
         return root
     }
@@ -739,6 +808,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         l.isEnabled = linesVisible
         r.addChild(l)
         let bl = CityModel.blocks(lots)
+        bl.addChild(CityModel.addressFaces(lots))
         bl.isEnabled = blocksVisible
         r.addChild(bl)
         root = r; lines = l; blocks = bl

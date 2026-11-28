@@ -411,77 +411,89 @@ enum CityModel {
         return UIColor(white: 1.0, alpha: 1)
     }
 
-    /// The pointed-at lot: the zoning height box (or a flat plate when there is no height overlay),
-    /// its edges, and a label. Returns the root and the label (which faces the viewer each frame).
-    static func highlight(_ lot: CityLot) -> (Entity, Entity) {
+    /// The colour group a zone falls in (one mesh per group for the zone blocks).
+    static func group(_ zone: String) -> String {
+        let z = zone.uppercased()
+        if z == "EXCLUDED" { return "EXCLUDED" }
+        if z.hasPrefix("CR") || z == "CL" { return "CR" }
+        for k in ["R", "E", "I", "O", "U"] where z.hasPrefix(k) { return k }
+        return "-"
+    }
+
+    /// Every lot as a faint block in its zone colour, lot outline raised to its height limit
+    /// (a 0.3 m slab where there is no height overlay). One mesh per colour group.
+    static func blocks(_ lots: [CityLot]) -> Entity {
+        let root = Entity()
+        var builders: [String: Builder] = [:]
+        for lot in lots {
+            let key = group(lot.zone)
+            let b = builders[key] ?? Builder()
+            builders[key] = b
+            for r in lot.rings { addPrism(b, r, height: lot.height ?? 0.3) }
+        }
+        let sort = ModelSortGroup(depthPass: nil)
+        for (key, b) in builders {
+            guard let mesh = b.mesh("blocks-\(key)") else { continue }
+            let colour = colour(key)
+            for (order, cull) in [(Int32(0), PhysicallyBasedMaterial.FaceCulling.front), (1, .back)] {
+                var m = PhysicallyBasedMaterial()
+                m.baseColor = .init(tint: colour)
+                m.emissiveColor = .init(color: colour)
+                m.emissiveIntensity = 0.35
+                m.blending = .transparent(opacity: .init(floatLiteral: 0.13))
+                m.faceCulling = cull
+                let e = ModelEntity(mesh: mesh, materials: [m])
+                e.components.set(ModelSortGroupComponent(group: sort, order: order))
+                root.addChild(e)
+            }
+        }
+        return root
+    }
+
+    /// The observed lot, bright: its zoning block and edges. Its zoning text goes to the screen
+    /// card, not into the scene (David, 2026-11-28: a flat HUD reads better than a label in 3D).
+    static func highlight(_ lot: CityLot) -> Entity {
         let root = Entity()
         let colour = colour(lot.zone)
-        let h = max(lot.height ?? 0, 0.06)
+        let h = max(lot.height ?? 0.3, 0.06)
         for r in lot.rings {
             if let mesh = prism(r, height: h) {
-                let group = ModelSortGroup(depthPass: nil)
+                let sort = ModelSortGroup(depthPass: nil)
                 for (order, cull) in [(Int32(0), PhysicallyBasedMaterial.FaceCulling.front), (1, .back)] {
                     var m = PhysicallyBasedMaterial()
                     m.baseColor = .init(tint: colour)
                     m.emissiveColor = .init(color: colour)
-                    m.emissiveIntensity = 0.4
-                    m.blending = .transparent(opacity: .init(floatLiteral: 0.25))
+                    m.emissiveIntensity = 0.6
+                    m.blending = .transparent(opacity: .init(floatLiteral: 0.42))
                     m.faceCulling = cull
                     let e = ModelEntity(mesh: mesh, materials: [m])
-                    e.components.set(ModelSortGroupComponent(group: group, order: order))
+                    e.components.set(ModelSortGroupComponent(group: sort, order: order))
                     root.addChild(e)
                 }
             }
             var edge = UnlitMaterial(color: colour)
-            edge.blending = .transparent(opacity: .init(floatLiteral: 0.9))
+            edge.blending = .transparent(opacity: .init(floatLiteral: 0.95))
             for i in r.indices {
                 let a = p3(r[i], 0.06), b = p3(r[(i + 1) % r.count], 0.06)
-                root.addChild(SiteModel.bar(a, b, 0.06, edge))
-                if lot.height != nil {
-                    root.addChild(SiteModel.bar(a + [0, h - 0.06, 0], b + [0, h - 0.06, 0], 0.04, edge))
-                    if r.count <= 24 { root.addChild(SiteModel.bar(a, a + [0, h - 0.06, 0], 0.03, edge)) }
-                }
+                root.addChild(SiteModel.bar(a, b, 0.07, edge))
+                root.addChild(SiteModel.bar(a + [0, h - 0.06, 0], b + [0, h - 0.06, 0], 0.05, edge))
+                if r.count <= 24 { root.addChild(SiteModel.bar(a, a + [0, h - 0.06, 0], 0.04, edge)) }
             }
         }
-        let label = makeLabel(lot.lines)
-        label.position = p3(lot.point, max(lot.height ?? 0, 3) + 1.2)
-        root.addChild(label)
-        return (root, label)
-    }
-
-    /// Text lines on a dark card, facing +z; the caller turns it toward the viewer.
-    static func makeLabel(_ lines: [String]) -> Entity {
-        let root = Entity()
-        let white = UnlitMaterial(color: .white)
-        var y: Float = 0
-        var width: Float = 0
-        var parts: [(ModelEntity, Float)] = []
-        for (i, line) in lines.enumerated() {
-            let size: CGFloat = i == 0 ? 0.42 : 0.30
-            let mesh = MeshResource.generateText(line, extrusionDepth: 0.005,
-                                                 font: .systemFont(ofSize: size, weight: i == 0 ? .bold : .regular),
-                                                 containerFrame: .zero, alignment: .center, lineBreakMode: .byTruncatingTail)
-            let e = ModelEntity(mesh: mesh, materials: [white])
-            let bb = mesh.bounds
-            width = max(width, bb.extents.x)
-            y -= Float(size) * 1.25
-            parts.append((e, y))
-            e.position = SIMD3(-bb.center.x, y - bb.center.y, 0.01)
-            root.addChild(e)
-        }
-        for (e, _) in parts { e.position.y -= y / 2 }
-        var card = UnlitMaterial(color: .black)
-        card.blending = .transparent(opacity: .init(floatLiteral: 0.55))
-        let back = ModelEntity(mesh: .generatePlane(width: width + 0.4, height: -y + 0.3), materials: [card])
-        root.addChild(back)
         return root
     }
 
     /// A closed prism over the ring, 0...h, with proper caps for concave lots.
     static func prism(_ ring: [SIMD2<Float>], height h: Float) -> MeshResource? {
-        let r = Geo.clean(ring)
-        guard r.count >= 3 else { return nil }
         let b = Builder()
+        addPrism(b, ring, height: h)
+        return b.mesh("lot")
+    }
+
+    /// Adds a closed prism over the ring (0...h) to a builder.
+    static func addPrism(_ b: Builder, _ ring: [SIMD2<Float>], height h: Float) {
+        let r = Geo.clean(ring)
+        guard r.count >= 3 else { return }
         let ccw = Geo.signedArea(r) > 0
         for i in r.indices {
             let a = r[i], c = r[(i + 1) % r.count]
@@ -500,7 +512,6 @@ enum CityModel {
             b.tri(p3(a, 0), p3(c, 0), p3(d, 0), SIMD3(0, -1, 0))
             i += 3
         }
-        return b.mesh("lot")
     }
 }
 
@@ -510,6 +521,8 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     weak var arView: ARView?
     var onStatus: ((String) -> Void)?
     var onPoint: ((String) -> Void)?
+    /// The observed lot for the screen card: its lines (address, zoning, height, distance) and colour.
+    var onCard: (([String], UIColor?) -> Void)?
     /// The placement badge: text and level (0 waiting, 1 localizing, 2 localized, 3 approximate, 4 failed).
     var onBadge: ((String, Int) -> Void)?
     let radius: Double = 100
@@ -517,6 +530,9 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     static let phoneHeight: Float = 1.4
     var linesVisible = true {
         didSet { if linesVisible != oldValue { lines?.isEnabled = linesVisible } }
+    }
+    var blocksVisible = true {
+        didSet { if blocksVisible != oldValue { blocks?.isEnabled = blocksVisible } }
     }
 
     private let location = CLLocationManager()
@@ -535,8 +551,8 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     private var geoAnchor: ARGeoAnchor?
     private var root: Entity?
     private var lines: Entity?
+    private var blocks: Entity?
     private var highlight: Entity?
-    private var label: Entity?
     private var pointed: Int?
     private var pointedT: Float = 0
     private var fetching = false
@@ -710,7 +726,8 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     private func removeAnchor() {
         if let anchor { arView?.scene.removeAnchor(anchor) }
         if let geoAnchor { arView?.session.remove(anchor: geoAnchor) }
-        anchor = nil; geoAnchor = nil; root = nil; lines = nil; highlight = nil; label = nil; pointed = nil
+        anchor = nil; geoAnchor = nil; root = nil; lines = nil; blocks = nil; highlight = nil; pointed = nil
+        card([], nil)
     }
 
     /// Builds the lot lines under a fresh anchor at the load origin, once both the data and the tracking mode are ready.
@@ -721,7 +738,10 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         let l = CityModel.lines(lots)
         l.isEnabled = linesVisible
         r.addChild(l)
-        root = r; lines = l
+        let bl = CityModel.blocks(lots)
+        bl.isEnabled = blocksVisible
+        r.addChild(bl)
+        root = r; lines = l; blocks = bl
         if mode == "geo" {
             let ga = ARGeoAnchor(coordinate: origin)
             arView.session.add(anchor: ga)
@@ -762,17 +782,12 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         let d = -SIMD3<Float>(camera.columns.2.x, camera.columns.2.y, camera.columns.2.z)
         let lo = anchor.convert(position: o, from: nil)
         let ld = simd_normalize(anchor.convert(direction: d, from: nil))
-        if let label {
-            let toEye = lo - label.position(relativeTo: anchor)
-            label.orientation = simd_quatf(angle: atan2(toEye.x, toEye.z), axis: SIMD3(0, 1, 0))
-            label.scale = SIMD3(repeating: max(1, simd_length(toEye) / 15))
-        }
         let now = CACurrentMediaTime()
         guard now - lastTick > 0.1 else { return }
         lastTick = now
 
         if mode == "geo" && !localized {
-            if pointed != nil { highlight?.removeFromParent(); highlight = nil; label = nil; pointed = nil }
+            if pointed != nil { highlight?.removeFromParent(); highlight = nil; pointed = nil; card([], nil) }
             if now - lastPointText > 0.5 {
                 lastPointText = now
                 DispatchQueue.main.async { self.onPoint?("waiting for Apple to localize (point at the buildings)") }
@@ -789,11 +804,13 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         }
         if best?.i != pointed {
             pointed = best?.i
-            highlight?.removeFromParent(); highlight = nil; label = nil
+            highlight?.removeFromParent(); highlight = nil
             if let i = pointed {
-                let (h, l) = CityModel.highlight(lots[i])
+                let h = CityModel.highlight(lots[i])
                 root.addChild(h)
-                highlight = h; label = l
+                highlight = h
+            } else {
+                card([], nil)
             }
             lastPointText = 0
         }
@@ -802,6 +819,16 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
             lastPointText = now
             let text = pointed.map { String(format: "%@ · %.0f m", lots[$0].label, pointedT) } ?? "nothing (aim at a lot within \(Int(Self.reach)) m)"
             DispatchQueue.main.async { self.onPoint?(text) }
+            if let i = pointed {
+                card(lots[i].lines + [String(format: "%.0f m away", pointedT)], CityModel.colour(lots[i].zone))
+            }
         }
+    }
+
+    private var lastCard: [String] = []
+    private func card(_ lines: [String], _ colour: UIColor?) {
+        guard lines != lastCard else { return }
+        lastCard = lines
+        DispatchQueue.main.async { self.onCard?(lines, colour) }
     }
 }

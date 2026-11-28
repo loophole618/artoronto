@@ -21,6 +21,9 @@ final class AppState: ObservableObject {
     @Published var cityText = "Toronto"
     @Published var pointText = "nothing yet"
     @Published var cityLines = true
+    @Published var cityBlocks = true
+    @Published var cardLines: [String] = []
+    @Published var cardColour = UIColor.white
     @Published var cityBadge = "WAITING FOR GPS"
     @Published var cityBadgeLevel = 0
 
@@ -116,10 +119,16 @@ struct ContentView: View {
 
             if state.scale == .city {
                 Reticle().frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea().allowsHitTesting(false)
-                PlacementBadge(text: state.cityBadge, level: state.cityBadgeLevel)
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .padding(.top, 58)
-                    .allowsHitTesting(false)
+                VStack(spacing: 8) {
+                    PlacementBadge(text: state.cityBadge, level: state.cityBadgeLevel)
+                    if !state.cardLines.isEmpty {
+                        LotCard(lines: state.cardLines, colour: Color(uiColor: state.cardColour))
+                    }
+                }
+                .frame(maxHeight: .infinity, alignment: .top)
+                .padding(.top, 58)
+                .padding(.horizontal, 16)
+                .allowsHitTesting(false)
             }
 
             if state.scale == nil {
@@ -233,6 +242,7 @@ struct ContentView: View {
     private var cityControls: some View {
         HStack(spacing: 8) {
             menu
+            button(state.cityBlocks ? "BLOCKS ✓" : "BLOCKS ✗", state.cityBlocks ? .orange : .gray) { state.cityBlocks.toggle() }
             button(state.cityLines ? "LINES ✓" : "LINES ✗", state.cityLines ? .teal : .gray) { state.cityLines.toggle() }
             button("RELOAD ⟳", .blue) { state.city.reload() }
         }
@@ -322,6 +332,7 @@ struct ContentView: View {
         Picker("City", selection: .constant("Toronto")) {
             Text("Toronto").tag("Toronto")
         }
+        Toggle("Zoning blocks", isOn: $state.cityBlocks)
         Toggle("Lot lines", isOn: $state.cityLines)
         Button("Reload around me") { state.city.reload() }
     }
@@ -536,6 +547,9 @@ struct ARViewContainer: UIViewRepresentable {
         state.city.arView = arView
         state.city.onStatus = { text in DispatchQueue.main.async { if state.cityText != text { state.cityText = text } } }
         state.city.onPoint = { text in DispatchQueue.main.async { if state.pointText != text { state.pointText = text } } }
+        state.city.onCard = { lines, colour in
+            DispatchQueue.main.async { state.cardLines = lines; if let colour { state.cardColour = colour } }
+        }
         state.city.onBadge = { text, level in DispatchQueue.main.async { state.cityBadge = text; state.cityBadgeLevel = level } }
         state.runMode = { [weak c] m in c?.run(m) }
         state.pauseAll = { [weak c] in c?.pause() }
@@ -674,6 +688,7 @@ struct ARViewContainer: UIViewRepresentable {
             if mode != .street { state.splat.visible = false }
             if mode == .city, let frame = arView?.session.currentFrame {
                 state.city.linesVisible = state.cityLines
+                state.city.blocksVisible = state.cityBlocks
                 state.city.tick(camera: frame.camera.transform)
             }
             guard mode == .street, let frame = arView?.session.currentFrame else { return }
@@ -1093,6 +1108,33 @@ struct PlacementBadge: View {
         case 4: return .red
         default: return .gray
         }
+    }
+}
+
+/// CITY: the observed lot's zoning, flat on the screen (address, zone, height, distance).
+struct LotCard: View {
+    let lines: [String]
+    let colour: Color
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            RoundedRectangle(cornerRadius: 3).fill(colour).frame(width: 6)
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { i, line in
+                    Text(line)
+                        .font(i == 0 ? .system(size: 18, weight: .heavy, design: .rounded)
+                                     : .system(size: 14, weight: i == 1 ? .semibold : .regular, design: .monospaced))
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.7)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(12)
+        .foregroundStyle(.white)
+        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(colour.opacity(0.8), lineWidth: 1.5))
     }
 }
 

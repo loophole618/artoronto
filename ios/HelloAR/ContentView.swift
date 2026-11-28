@@ -244,7 +244,7 @@ struct ContentView: View {
             menu
             button(state.cityBlocks ? "BLOCKS ✓" : "BLOCKS ✗", state.cityBlocks ? .orange : .gray) { state.cityBlocks.toggle() }
             button(state.cityLines ? "LINES ✓" : "LINES ✗", state.cityLines ? .teal : .gray) { state.cityLines.toggle() }
-            button("RELOAD ⟳", .blue) { state.city.reload() }
+            button("RESYNC ⟳", .blue) { state.city.resync() }
         }
     }
 
@@ -334,7 +334,8 @@ struct ContentView: View {
         }
         Toggle("Zoning blocks", isOn: $state.cityBlocks)
         Toggle("Lot lines", isOn: $state.cityLines)
-        Button("Reload around me") { state.city.reload() }
+        Button("Resync: re-localize and reload here") { state.city.resync() }
+        Button("Reload lots around me") { state.city.reload() }
     }
 
     @ViewBuilder private var petMenu: some View {

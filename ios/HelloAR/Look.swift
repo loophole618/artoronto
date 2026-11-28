@@ -8,18 +8,28 @@ import AVFoundation
 final class LookClient: ObservableObject {
     @Published var state = "looking for the studio on Wi-Fi…"
     private var endpoint: NWEndpoint?
-    private let browser = NWBrowser(for: .bonjour(type: "_skyelook._tcp", domain: nil), using: .tcp)
+    private var browser: NWBrowser?
 
-    init() {
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
+    init() { browse() }
+
+    /// Looks for the studio over Bonjour. Off the home Wi-Fi (on cellular) the search fails; a failed
+    /// browser can't restart, so a new one tries again every 10 s and finds the studio once home.
+    private func browse() {
+        browser?.cancel()
+        let b = NWBrowser(for: .bonjour(type: "_skyelook._tcp", domain: nil), using: .tcp)
+        b.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
             self.endpoint = results.first?.endpoint
             self.state = self.endpoint == nil ? "studio not found on this Wi-Fi" : "studio found"
         }
-        browser.stateUpdateHandler = { [weak self] s in
-            if case .failed = s { self?.state = "can't search the Wi-Fi (local network permission?)" }
+        b.stateUpdateHandler = { [weak self] s in
+            guard case .failed = s else { return }
+            self?.endpoint = nil
+            self?.state = "not on the studio's Wi-Fi (LOOK works at home)"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.browse() }
         }
-        browser.start(queue: .main)
+        browser = b
+        b.start(queue: .main)
     }
 
     func send(kind: String, app: String, note: String, info: [String: String], image: UIImage?, maxWidth: CGFloat,

@@ -4,6 +4,7 @@ import RealityKit
 import ARKit
 import CoreLocation
 import UIKit
+import Metal
 
 /// One lot, in metres around the layer's origin: x east, y north.
 struct CityLot {
@@ -417,6 +418,30 @@ enum CityModel {
         return UIColor(white: 1.0, alpha: 1)
     }
 
+    static let shaderLibrary: MTLLibrary? = MTLCreateSystemDefaultDevice()?.makeDefaultLibrary()
+
+    /// See-through zone tint that fades out within a few metres of the camera (ZoneBlock.metal);
+    /// a plain PhysicallyBasedMaterial if the shader isn't there.
+    static func zoneMaterial(_ colour: UIColor, opacity: Float, emissive: Float,
+                             cull: PhysicallyBasedMaterial.FaceCulling) -> RealityKit.Material {
+        if let lib = shaderLibrary,
+           var m = try? CustomMaterial(surfaceShader: CustomMaterial.SurfaceShader(named: "zoneBlockSurface", in: lib),
+                                       lightingModel: .lit) {
+            m.baseColor = .init(tint: colour)
+            m.custom.value = SIMD4<Float>(emissive, 0, 0, 0)
+            m.blending = .transparent(opacity: .init(floatLiteral: opacity))
+            m.faceCulling = cull
+            return m
+        }
+        var m = PhysicallyBasedMaterial()
+        m.baseColor = .init(tint: colour)
+        m.emissiveColor = .init(color: colour)
+        m.emissiveIntensity = emissive
+        m.blending = .transparent(opacity: .init(floatLiteral: opacity))
+        m.faceCulling = cull
+        return m
+    }
+
     /// The colour group a zone falls in (one mesh per group for the zone blocks).
     static func group(_ zone: String) -> String {
         let z = zone.uppercased()
@@ -442,12 +467,7 @@ enum CityModel {
             guard let mesh = b.mesh("blocks-\(key)") else { continue }
             let colour = colour(key)
             for (order, cull) in [(Int32(0), PhysicallyBasedMaterial.FaceCulling.front), (1, .back)] {
-                var m = PhysicallyBasedMaterial()
-                m.baseColor = .init(tint: colour)
-                m.emissiveColor = .init(color: colour)
-                m.emissiveIntensity = 0.35
-                m.blending = .transparent(opacity: .init(floatLiteral: 0.13))
-                m.faceCulling = cull
+                let m = zoneMaterial(colour, opacity: 0.13, emissive: 0.35, cull: cull)
                 let e = ModelEntity(mesh: mesh, materials: [m])
                 e.components.set(ModelSortGroupComponent(group: sort, order: order))
                 root.addChild(e)
@@ -531,12 +551,7 @@ enum CityModel {
             if let mesh = prism(r, height: h) {
                 let sort = ModelSortGroup(depthPass: nil)
                 for (order, cull) in [(Int32(0), PhysicallyBasedMaterial.FaceCulling.front), (1, .back)] {
-                    var m = PhysicallyBasedMaterial()
-                    m.baseColor = .init(tint: colour)
-                    m.emissiveColor = .init(color: colour)
-                    m.emissiveIntensity = 0.6
-                    m.blending = .transparent(opacity: .init(floatLiteral: 0.42))
-                    m.faceCulling = cull
+                    let m = zoneMaterial(colour, opacity: 0.42, emissive: 0.6, cull: cull)
                     let e = ModelEntity(mesh: mesh, materials: [m])
                     e.components.set(ModelSortGroupComponent(group: sort, order: order))
                     root.addChild(e)
@@ -680,6 +695,18 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         mode = ""
     }
 
+    /// Start over from here: a fresh Apple localization (a new match against its street imagery;
+    /// there is no API to ask for a re-match) and the lots reloaded around the phone.
+    func resync() {
+        guard running, let fix = bestFix else { return }
+        removeAnchor()
+        lots = []; origin = nil
+        generation += 1
+        fetching = false
+        if mode == "geo" { startGeo() }
+        fetch(around: fix.coordinate)
+    }
+
     /// Load again around where the phone is now.
     func reload() {
         guard running, !fetching, let fix = bestFix else { return }
@@ -700,6 +727,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     private func startGeo() {
         guard let arView else { return }
         mode = "geo"
+        localized = false
         let config = ARGeoTrackingConfiguration()
         config.planeDetection = [.horizontal]
         arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
@@ -741,10 +769,22 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         }
         placeText = "Apple anchor \(state) · accuracy \(acc)"
         localized = s.state == .localized
+        let hint: String
+        switch s.stateReason {
+        case .devicePointedTooLow: hint = "point the phone up at the buildings"
+        case .visualLocalizationFailed: hint = "can't match the street yet: face the buildings"
+        case .worldTrackingUnstable: hint = "hold the phone steadier"
+        case .geoDataNotLoaded: hint = "loading Apple's street data"
+        case .waitingForLocation: hint = "waiting for GPS"
+        case .needLocationPermissions: hint = "needs location permission"
+        default: hint = "point at the buildings"
+        }
         switch s.state {
+        case .localized where s.accuracy == .low:
+            badge("LOCALIZED · accuracy low: face the house fronts, or RESYNC", 2)
         case .localized: badge("LOCALIZED ✓ · accuracy \(acc)", 2)
         case .notAvailable: badge("NO APPLE ANCHORS HERE", 4)
-        default: badge("LOCALIZING… point at the buildings", 1)
+        default: badge("LOCALIZING… \(hint)", 1)
         }
         refreshStatus()
     }

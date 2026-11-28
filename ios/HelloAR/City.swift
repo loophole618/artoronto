@@ -136,7 +136,8 @@ enum CityData {
     }
 
     /// Lots inside the box around `c`, each tagged with its zone, height overlay and address.
-    static func load(around c: CLLocationCoordinate2D, radius: Double) async throws -> [CityLot] {
+    static func load(around c: CLLocationCoordinate2D, radius: Double, origin: CLLocationCoordinate2D? = nil) async throws -> [CityLot] {
+        let o = origin ?? c
         let pf = try await query(parcels, fields: "OBJECTID,PARCELID,FEATURE_TYPE,DATE_EXPIRY", box: box(c, radius))
         let b = cover(pf, around: c, radius: radius, cap: 400)
         async let z = query(zoning, fields: "ZN_ZONE,ZN_STRING", box: b)
@@ -150,9 +151,9 @@ enum CityData {
         let nf = (try? await n) ?? []
         let ff = (try? await fb) ?? []
 
-        let k = metresPerDegree(c.latitude)
+        let k = metresPerDegree(o.latitude)
         func local(_ ll: [Double]) -> SIMD2<Float> {
-            SIMD2(Float((ll[0] - c.longitude) * k.lon), Float((ll[1] - c.latitude) * k.lat)) + datumShift
+            SIMD2(Float((ll[0] - o.longitude) * k.lon), Float((ll[1] - o.latitude) * k.lat)) + datumShift
         }
         func rings(_ f: Feature) -> [[SIMD2<Float>]] {
             f.rings.map { Geo.clean($0.filter { $0.count >= 2 }.map(local)) }.filter { $0.count >= 3 }
@@ -458,17 +459,18 @@ enum CityModel {
     /// Each addressed lot's address, standing on its front face. Toronto's parcel fabric has no
     /// road parcels, so an edge with no lot just outside it faces a street or lane; of those, the
     /// front is the one nearest the lot's address point (the City places those at the front).
-    static func addressFaces(_ lots: [CityLot]) -> Entity {
+    static func addressFaces(_ lots: [CityLot], neighbours: [CityLot]? = nil) -> Entity {
+        let others = neighbours ?? lots
         let root = Entity()
         var white = UnlitMaterial(color: .white)
         white.blending = .transparent(opacity: .init(floatLiteral: 0.92))
-        let boxes = lots.map { lot -> (SIMD2<Float>, SIMD2<Float>) in
+        let boxes = others.map { lot -> (SIMD2<Float>, SIMD2<Float>) in
             let pts = lot.rings.flatMap { $0 }
             return (pts.reduce(SIMD2<Float>(repeating: .infinity)) { simd_min($0, $1) },
                     pts.reduce(SIMD2<Float>(repeating: -.infinity)) { simd_max($0, $1) })
         }
-        func inAnotherLot(_ q: SIMD2<Float>, _ k: Int) -> Bool {
-            for (j, lot) in lots.enumerated() where j != k {
+        func inAnotherLot(_ q: SIMD2<Float>, _ id: Int) -> Bool {
+            for (j, lot) in others.enumerated() where lot.id != id {
                 let (lo, hi) = boxes[j]
                 if q.x < lo.x || q.y < lo.y || q.x > hi.x || q.y > hi.y { continue }
                 if lot.rings.contains(where: { Geo.contains($0, q) }) { return true }
@@ -480,7 +482,7 @@ enum CityModel {
             let t = max(0, min(1, simd_dot(q - a, e) / max(simd_dot(e, e), 1e-6)))
             return simd_distance(q, a + e * t)
         }
-        for (k, lot) in lots.enumerated() {
+        for lot in lots {
             guard !lot.street.isEmpty,
                   let ring = lot.rings.max(by: { Geo.area($0) < Geo.area($1) }).map(Geo.clean), ring.count >= 3 else { continue }
             let ccw = Geo.signedArea(ring) > 0
@@ -489,7 +491,7 @@ enum CityModel {
                 let a = ring[i], b = ring[(i + 1) % ring.count], e = b - a
                 guard simd_length(e) > 2 else { continue }
                 let out = simd_normalize(ccw ? SIMD2(e.y, -e.x) : SIMD2(-e.y, e.x))
-                edges.append((a, b, out, !inAnotherLot((a + b) / 2 + out * 1.5, k)))
+                edges.append((a, b, out, !inAnotherLot((a + b) / 2 + out * 1.5, lot.id)))
             }
             let open = edges.filter { $0.open }
             let pool = open.isEmpty ? edges : open
@@ -598,11 +600,26 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     static let reach: Float = 150
     static let phoneHeight: Float = 1.4
     var linesVisible = true {
-        didSet { if linesVisible != oldValue { lines?.isEnabled = linesVisible } }
+        didSet { if linesVisible != oldValue { chunks.forEach { $0.lines.isEnabled = linesVisible } } }
     }
     var blocksVisible = true {
-        didSet { if blocksVisible != oldValue { blocks?.isEnabled = blocksVisible } }
+        didSet { if blocksVisible != oldValue { chunks.forEach { $0.blocks.isEnabled = blocksVisible } } }
     }
+    /// Walk this far (AR tracking, in metres) from the last load and the lots around you are topped up;
+    /// chunks farther than `dropAt` are let go (David, 2026-11-28: the 100 m should move with me).
+    static let topUpEvery: Float = 35
+    static let dropAt: Float = 250
+
+    /// One load's worth of NEW lots, drawn as one group, dropped as one group.
+    private struct Chunk {
+        let entity: Entity
+        let lines: Entity
+        let blocks: Entity
+        let ids: Set<Int>
+        let centre: SIMD2<Float>
+    }
+    private var chunks: [Chunk] = []
+    private var lastLoadAt: SIMD2<Float>?
 
     private let location = CLLocationManager()
     private var running = false
@@ -619,8 +636,6 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     private var anchor: AnchorEntity?
     private var geoAnchor: ARGeoAnchor?
     private var root: Entity?
-    private var lines: Entity?
-    private var blocks: Entity?
     private var highlight: Entity?
     private var pointed: Int?
     private var pointedT: Float = 0
@@ -743,12 +758,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         }
         let now = CACurrentMediaTime()
         if !fetching, fix.horizontalAccuracy <= 30, now - failedAt > 10 {
-            if origin == nil {
-                fetch(around: fix.coordinate)
-            } else if let o = origin,
-                      CLLocation(latitude: o.latitude, longitude: o.longitude).distance(from: fix) > radius * 0.6 {
-                fetch(around: fix.coordinate)   // walked toward the edge of what's loaded
-            }
+            if origin == nil { fetch(around: fix.coordinate) }
         }
         if origin == nil && !fetching {
             countText = "waiting for GPS (±\(Int(fix.horizontalAccuracy)) m)"
@@ -787,7 +797,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         self.lots = lots
         origin = c
         let zoned = lots.filter { $0.height != nil }.count
-        countText = "\(lots.count) lots within \(Int(radius)) m (\(zoned) with a height)"
+        countText = "\(lots.count) lots within \(Int(radius)) m (\(zoned) with a height) · follows you"
         refreshStatus()
         placeAnchor()
     }
@@ -795,7 +805,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     private func removeAnchor() {
         if let anchor { arView?.scene.removeAnchor(anchor) }
         if let geoAnchor { arView?.session.remove(anchor: geoAnchor) }
-        anchor = nil; geoAnchor = nil; root = nil; lines = nil; blocks = nil; highlight = nil; pointed = nil
+        anchor = nil; geoAnchor = nil; root = nil; chunks = []; lastLoadAt = nil; highlight = nil; pointed = nil
         card([], nil)
     }
 
@@ -804,14 +814,9 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         guard let arView, let origin, !lots.isEmpty, !mode.isEmpty else { return }
         removeAnchor()
         let r = Entity()
-        let l = CityModel.lines(lots)
-        l.isEnabled = linesVisible
-        r.addChild(l)
-        let bl = CityModel.blocks(lots)
-        bl.addChild(CityModel.addressFaces(lots))
-        bl.isEnabled = blocksVisible
-        r.addChild(bl)
-        root = r; lines = l; blocks = bl
+        root = r
+        addChunk(lots)
+        lastLoadAt = SIMD2<Float>(0, 0)   // the first load was centred on the origin
         if mode == "geo" {
             let ga = ARGeoAnchor(coordinate: origin)
             arView.session.add(anchor: ga)
@@ -828,6 +833,74 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
             if let f = bestFix { compassPlace(f) }
         }
         onPoint?("aim the phone at a lot")
+    }
+
+    /// Draws `fresh` lots as one chunk; open edges for their address faces are tested against every loaded lot.
+    private func addChunk(_ fresh: [CityLot]) {
+        guard let root, !fresh.isEmpty else { return }
+        let e = Entity()
+        let l = CityModel.lines(fresh)
+        l.isEnabled = linesVisible
+        let b = CityModel.blocks(fresh)
+        b.addChild(CityModel.addressFaces(fresh, neighbours: lots))
+        b.isEnabled = blocksVisible
+        e.addChild(l)
+        e.addChild(b)
+        root.addChild(e)
+        let centre = fresh.map { $0.point }.reduce(SIMD2<Float>(0, 0), +) / Float(fresh.count)
+        chunks.append(Chunk(entity: e, lines: l, blocks: b, ids: Set(fresh.map { $0.id }), centre: centre))
+    }
+
+    /// Loads the lots around `p` (metres from the origin) and adds the ones not already here;
+    /// lets go of chunks left far behind.
+    private func topUp(at p: SIMD2<Float>) {
+        guard let origin else { return }
+        fetching = true
+        let gen = generation
+        let k = CityData.metresPerDegree(origin.latitude)
+        let c = CLLocationCoordinate2D(latitude: origin.latitude + Double(p.y) / k.lat,
+                                       longitude: origin.longitude + Double(p.x) / k.lon)
+        let r = radius
+        Task {
+            do {
+                let got = try await CityData.load(around: c, radius: r, origin: origin)
+                DispatchQueue.main.async {
+                    guard gen == self.generation else { return }
+                    self.fetching = false
+                    self.lastLoadAt = p
+                    self.merge(got, phone: p)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard gen == self.generation else { return }
+                    self.fetching = false
+                    self.failedAt = CACurrentMediaTime()
+                    self.countText = "\(self.lots.count) lots · couldn't load more (\(error.localizedDescription)), retrying"
+                    self.refreshStatus()
+                }
+            }
+        }
+    }
+
+    private func merge(_ got: [CityLot], phone p: SIMD2<Float>) {
+        var dropped = Set<Int>()
+        chunks.removeAll { c in
+            guard simd_distance(c.centre, p) > Self.dropAt else { return false }
+            c.entity.removeFromParent()
+            dropped.formUnion(c.ids)
+            return true
+        }
+        let known = Set(lots.map { $0.id })
+        let fresh = got.filter { !known.contains($0.id) }
+        if !dropped.isEmpty || !fresh.isEmpty {
+            // the lot list changes, so the observed lot's index does too: let tick() pick it again
+            highlight?.removeFromParent(); highlight = nil; pointed = nil
+        }
+        if !dropped.isEmpty { lots.removeAll { dropped.contains($0.id) } }
+        lots += fresh
+        addChunk(fresh)
+        countText = "\(lots.count) lots around you · +\(fresh.count) new, \(dropped.count) let go"
+        refreshStatus()
     }
 
     /// GPS + compass: put the origin where the best fix so far says it is, relative to the phone.
@@ -865,6 +938,9 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
             return
         }
         let o2 = SIMD2<Float>(lo.x, -lo.z), d2 = SIMD2<Float>(ld.x, -ld.z)
+        if !fetching, let last = lastLoadAt, simd_distance(o2, last) > Self.topUpEvery, now - failedAt > 10 {
+            topUp(at: o2)
+        }
         var best: (i: Int, t: Float)?
         for (i, lot) in lots.enumerated() {
             let h = max(lot.height ?? 10, 4)

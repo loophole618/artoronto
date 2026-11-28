@@ -497,48 +497,12 @@ enum CityModel {
     /// road parcels, so an edge with no lot just outside it faces a street or lane; of those, the
     /// front is the one nearest the lot's address point (the City places those at the front).
     static func addressFaces(_ lots: [CityLot], neighbours: [CityLot]? = nil) -> Entity {
-        let others = neighbours ?? lots
+        let fronts = FrontFinder(neighbours ?? lots)
         let root = Entity()
         var white = UnlitMaterial(color: .white)
         white.blending = .transparent(opacity: .init(floatLiteral: 0.92))
-        let boxes = others.map { lot -> (SIMD2<Float>, SIMD2<Float>) in
-            let pts = lot.rings.flatMap { $0 }
-            return (pts.reduce(SIMD2<Float>(repeating: .infinity)) { simd_min($0, $1) },
-                    pts.reduce(SIMD2<Float>(repeating: -.infinity)) { simd_max($0, $1) })
-        }
-        func inAnotherLot(_ q: SIMD2<Float>, _ id: Int) -> Bool {
-            for (j, lot) in others.enumerated() where lot.id != id {
-                let (lo, hi) = boxes[j]
-                if q.x < lo.x || q.y < lo.y || q.x > hi.x || q.y > hi.y { continue }
-                if lot.rings.contains(where: { Geo.contains($0, q) }) { return true }
-            }
-            return false
-        }
-        func distance(_ q: SIMD2<Float>, _ a: SIMD2<Float>, _ b: SIMD2<Float>) -> Float {
-            let e = b - a
-            let t = max(0, min(1, simd_dot(q - a, e) / max(simd_dot(e, e), 1e-6)))
-            return simd_distance(q, a + e * t)
-        }
         for lot in lots {
-            guard !lot.street.isEmpty,
-                  let ring = lot.rings.max(by: { Geo.area($0) < Geo.area($1) }).map(Geo.clean), ring.count >= 3 else { continue }
-            let ccw = Geo.signedArea(ring) > 0
-            var edges: [(a: SIMD2<Float>, b: SIMD2<Float>, out: SIMD2<Float>, open: Bool)] = []
-            for i in ring.indices {
-                let a = ring[i], b = ring[(i + 1) % ring.count], e = b - a
-                guard simd_length(e) > 2 else { continue }
-                let out = simd_normalize(ccw ? SIMD2(e.y, -e.x) : SIMD2(-e.y, e.x))
-                edges.append((a, b, out, !inAnotherLot((a + b) / 2 + out * 1.5, lot.id)))
-            }
-            let open = edges.filter { $0.open }
-            let pool = open.isEmpty ? edges : open
-            let front: (a: SIMD2<Float>, b: SIMD2<Float>, out: SIMD2<Float>, open: Bool)?
-            if let q = lot.addressPoint {
-                front = pool.min { distance(q, $0.a, $0.b) < distance(q, $1.a, $1.b) }
-            } else {
-                front = pool.max { simd_distance($0.a, $0.b) < simd_distance($1.a, $1.b) }
-            }
-            guard let f = front else { continue }
+            guard !lot.street.isEmpty, let f = fronts.front(of: lot) else { continue }
 
             let mesh = MeshResource.generateText(lot.street, extrusionDepth: 0.01,
                                                  font: .systemFont(ofSize: 0.5, weight: .bold),
@@ -618,6 +582,64 @@ enum CityModel {
     }
 }
 
+/// A lot's front edge (metres, x east, y north) and its outward normal, toward the street.
+struct FrontEdge {
+    let a: SIMD2<Float>
+    let b: SIMD2<Float>
+    let out: SIMD2<Float>
+    var mid: SIMD2<Float> { (a + b) / 2 }
+}
+
+/// Finds lots' front edges. Toronto's parcel fabric has no road parcels, so an edge with no lot just
+/// outside it faces a street or lane; of those, the front is the one nearest the lot's address point
+/// (the City places those at the front), else the longest.
+struct FrontFinder {
+    let others: [CityLot]
+    private let boxes: [(SIMD2<Float>, SIMD2<Float>)]
+
+    init(_ others: [CityLot]) {
+        self.others = others
+        boxes = others.map { lot in
+            let pts = lot.rings.flatMap { $0 }
+            return (pts.reduce(SIMD2<Float>(repeating: .infinity)) { simd_min($0, $1) },
+                    pts.reduce(SIMD2<Float>(repeating: -.infinity)) { simd_max($0, $1) })
+        }
+    }
+
+    private func inAnotherLot(_ q: SIMD2<Float>, _ id: Int) -> Bool {
+        for (j, lot) in others.enumerated() where lot.id != id {
+            let (lo, hi) = boxes[j]
+            if q.x < lo.x || q.y < lo.y || q.x > hi.x || q.y > hi.y { continue }
+            if lot.rings.contains(where: { Geo.contains($0, q) }) { return true }
+        }
+        return false
+    }
+
+    private static func distance(_ q: SIMD2<Float>, _ a: SIMD2<Float>, _ b: SIMD2<Float>) -> Float {
+        let e = b - a
+        let t = max(0, min(1, simd_dot(q - a, e) / max(simd_dot(e, e), 1e-6)))
+        return simd_distance(q, a + e * t)
+    }
+
+    func front(of lot: CityLot) -> FrontEdge? {
+        guard let ring = lot.rings.max(by: { Geo.area($0) < Geo.area($1) }).map(Geo.clean), ring.count >= 3 else { return nil }
+        let ccw = Geo.signedArea(ring) > 0
+        var edges: [(edge: FrontEdge, open: Bool)] = []
+        for i in ring.indices {
+            let a = ring[i], b = ring[(i + 1) % ring.count], e = b - a
+            guard simd_length(e) > 2 else { continue }
+            let out = simd_normalize(ccw ? SIMD2(e.y, -e.x) : SIMD2(-e.y, e.x))
+            edges.append((FrontEdge(a: a, b: b, out: out), !inAnotherLot((a + b) / 2 + out * 1.5, lot.id)))
+        }
+        let open = edges.filter { $0.open }
+        let pool = (open.isEmpty ? edges : open).map { $0.edge }
+        if let q = lot.addressPoint {
+            return pool.min { Self.distance(q, $0.a, $0.b) < Self.distance(q, $1.a, $1.b) }
+        }
+        return pool.max { simd_distance($0.a, $0.b) < simd_distance($1.a, $1.b) }
+    }
+}
+
 /// Loads the lots around the phone, places them by Apple location anchors (or GPS + compass),
 /// and highlights whichever lot the phone is pointing at.
 final class CityLayer: NSObject, CLLocationManagerDelegate {
@@ -651,6 +673,9 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         let centre: SIMD2<Float>
     }
     private var chunks: [Chunk] = []
+    /// Holds a building test-fitted on a lot (FitLayer), in the lots' frame; emptied when the origin changes.
+    let fitHolder = Entity()
+    var onReset: (() -> Void)?
     private var lastFadeCamera = SIMD3<Float>(repeating: .infinity)
     private var lastLoadAt: SIMD2<Float>?
 
@@ -864,6 +889,8 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         if let anchor { arView?.scene.removeAnchor(anchor) }
         if let geoAnchor { arView?.session.remove(anchor: geoAnchor) }
         anchor = nil; geoAnchor = nil; root = nil; chunks = []; lastLoadAt = nil; highlight = nil; pointed = nil
+        fitHolder.removeFromParent()
+        onReset?()
         card([], nil)
     }
 
@@ -873,6 +900,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         removeAnchor()
         let r = Entity()
         root = r
+        r.addChild(fitHolder)
         addChunk(lots)
         lastLoadAt = SIMD2<Float>(0, 0)   // the first load was centred on the origin
         if mode == "geo" {
@@ -1034,6 +1062,12 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
                 card(lots[i].lines + [String(format: "%.0f m away", pointedT)], CityModel.colour(lots[i].zone))
             }
         }
+    }
+
+    /// The lot the phone points at now, with its front edge: where FIT puts a building.
+    func fitTarget() -> (lot: CityLot, front: FrontEdge)? {
+        guard let i = pointed, i < lots.count, let f = FrontFinder(lots).front(of: lots[i]) else { return nil }
+        return (lots[i], f)
     }
 
     private var lastCard: [String] = []

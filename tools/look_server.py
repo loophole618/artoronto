@@ -8,6 +8,9 @@
     kind "look": saved to field-tests/inbox/<time>-<app>.jpg + .json
     kind "live": frames kept in field-tests/inbox/live-<app>-<session>/, latest also as live-<app>.jpg
     kind "liveend": <time>-<app>-live.json naming the session folder
+- GET /fit/model.usdz and /fit/palette.json serve the CITY test-fit building and its colours from
+  field-tests/fit/ (made by tools/fit_palette.py). The app re-reads the palette every 2 s, so a
+  colour edited here shows on the phone while you look.
 - GET /ping answers "ok".
 Only addresses on the local network are accepted. Stdlib only.
 """
@@ -18,6 +21,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 INBOX = ROOT / "field-tests" / "inbox"
 INBOX.mkdir(parents=True, exist_ok=True)
 MAX_BYTES = 20 * 1024 * 1024
+FIT = ROOT / "field-tests" / "fit"
+FIT_FILES = {"model.usdz": "model/vnd.usdz+zip", "palette.json": "application/json"}
 
 
 def write(path, data):
@@ -49,6 +54,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._local():
             return self._reply(403, "local network only")
+        if self.path.startswith("/fit/"):
+            name = self.path[len("/fit/"):]
+            if name not in FIT_FILES or not (FIT / name).is_file():
+                return self._reply(404, "not here")
+            data = (FIT / name).read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", FIT_FILES[name])
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
         self._reply(200, "ok")
 
     def do_POST(self):

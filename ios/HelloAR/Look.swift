@@ -63,6 +63,35 @@ final class LookClient: ObservableObject {
         })
     }
 
+    /// GET a file the studio serves (e.g. "/fit/palette.json"); nil off the studio's Wi-Fi or on any error.
+    func get(_ path: String, completion: @escaping (Data?) -> Void) {
+        guard let endpoint else { completion(nil); return }
+        let conn = NWConnection(to: endpoint, using: .tcp)
+        let lock = NSLock()
+        var finished = false
+        var buffer = Data()
+        func finish(_ data: Data?) {
+            lock.lock(); let first = !finished; finished = true; lock.unlock()
+            guard first else { return }
+            conn.cancel()
+            DispatchQueue.main.async { completion(data) }
+        }
+        func read() {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { data, _, complete, error in
+                if let data { buffer.append(data) }
+                guard complete || error != nil else { return read() }
+                guard let split = buffer.range(of: Data("\r\n\r\n".utf8)) else { return finish(nil) }
+                let status = String(decoding: buffer[..<split.lowerBound], as: UTF8.self).prefix(while: { $0 != "\r" })
+                finish(status.contains(" 200 ") ? Data(buffer[split.upperBound...]) : nil)
+            }
+        }
+        conn.stateUpdateHandler = { s in if case .failed = s { finish(nil) } }
+        conn.start(queue: .global(qos: .utility))
+        conn.send(content: Data("GET \(path) HTTP/1.1\r\nHost: studio\r\nConnection: close\r\n\r\n".utf8),
+                  completion: .contentProcessed { error in if error != nil { finish(nil) } else { read() } })
+        DispatchQueue.global().asyncAfter(deadline: .now() + 60) { finish(nil) }
+    }
+
     private static func shrink(_ image: UIImage, maxWidth: CGFloat) -> UIImage {
         guard image.size.width > maxWidth else { return image }
         let size = CGSize(width: maxWidth, height: image.size.height * maxWidth / image.size.width)

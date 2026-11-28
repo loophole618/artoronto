@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 final class AppState: ObservableObject {
     enum Scale: String, CaseIterable { case city = "CITY", art = "ART", pet = "PET" }
     enum Mode: String, CaseIterable { case city = "CITY", street = "STREET", body = "BODY", pet = "PET" }
-    enum Pick { case site, avatar, splat }
+    enum Pick { case site, avatar, splat, fit }
 
     /// nil = the launch chooser is showing and no AR session runs.
     @Published var scale: Scale?
@@ -26,6 +26,11 @@ final class AppState: ObservableObject {
     @Published var cardColour = UIColor.white
     @Published var cityBadge = "WAITING FOR GPS"
     @Published var cityBadgeLevel = 0
+    /// FIT: Skyewriter's Downtown fourplex test-fitted on the lot you point at (Fit.swift).
+    let fit = FitLayer()
+    @Published var fitOn = false
+    @Published var fitText = "off"
+    @Published var fitSetback: Float = 4.5
 
     @Published var tracking = "starting…"
     @Published var trailing = false
@@ -180,7 +185,13 @@ struct ContentView: View {
             guard case .success(let url) = result else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            let saved = state.pick == .site ? Self.savedSite : (state.pick == .avatar ? Self.savedAvatar : Self.savedSplat)
+            let saved: URL
+            switch state.pick {
+            case .site: saved = Self.savedSite
+            case .avatar: saved = Self.savedAvatar
+            case .splat: saved = Self.savedSplat
+            case .fit: saved = FitLayer.savedModel
+            }
             try? FileManager.default.removeItem(at: saved)
             let from = (try? FileManager.default.copyItem(at: url, to: saved)) != nil ? saved : url
             switch state.pick {
@@ -189,6 +200,7 @@ struct ContentView: View {
             case .splat:
                 UserDefaults.standard.set(url.lastPathComponent, forKey: "splatName")
                 state.splat.load(url: from, label: url.lastPathComponent)
+            case .fit: state.fit.modelReplaced()
             }
         }
         .alert("Connect Firepearl to Sky", isPresented: $state.skyConnectOpen) {
@@ -240,11 +252,25 @@ struct ContentView: View {
     }
 
     private var cityControls: some View {
-        HStack(spacing: 8) {
-            menu
-            button(state.cityBlocks ? "BLOCKS ✓" : "BLOCKS ✗", state.cityBlocks ? .orange : .gray) { state.cityBlocks.toggle() }
-            button(state.cityLines ? "LINES ✓" : "LINES ✗", state.cityLines ? .teal : .gray) { state.cityLines.toggle() }
-            button("RESYNC ⟳", .blue) { state.city.resync() }
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                button(state.fitOn ? "🏠 FIT ✓" : "🏠 FIT", state.fitOn ? .green : .gray) { state.fit.toggle() }
+                    .frame(width: 96)
+                if state.fitOn {
+                    Text(String(format: "setback %.2f m", state.fitSetback))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                    Slider(value: $state.fitSetback, in: 0...12, step: 0.25)
+                }
+            }
+            .padding(state.fitOn ? 6 : 0)
+            .background(.black.opacity(state.fitOn ? 0.45 : 0), in: RoundedRectangle(cornerRadius: 12))
+            HStack(spacing: 8) {
+                menu
+                button(state.cityBlocks ? "BLOCKS ✓" : "BLOCKS ✗", state.cityBlocks ? .orange : .gray) { state.cityBlocks.toggle() }
+                button(state.cityLines ? "LINES ✓" : "LINES ✗", state.cityLines ? .teal : .gray) { state.cityLines.toggle() }
+                button("RESYNC ⟳", .blue) { state.city.resync() }
+            }
         }
     }
 
@@ -336,6 +362,11 @@ struct ContentView: View {
         Toggle("Lot lines", isOn: $state.cityLines)
         Button("Resync: re-localize and reload here") { state.city.resync() }
         Button("Reload lots around me") { state.city.reload() }
+        Menu("Fourplex (FIT)") {
+            Button(state.fitOn ? "Take the fourplex away" : "Fit on the lot I'm pointing at") { state.fit.toggle() }
+            Button("Setback back to 4.5 m") { state.fitSetback = 4.5 }
+            Button("Load fourplex from Files…") { state.pick = .fit; state.picking = true }
+        }
     }
 
     @ViewBuilder private var petMenu: some View {
@@ -392,6 +423,7 @@ struct ContentView: View {
                 Text("tracking: \(state.tracking)")
                 Text("city: \(state.cityText)")
                 Text("pointing: \(state.pointText)")
+                Text("fit: \(state.fitText)")
             } else if state.mode == .pet {
                 Text("tracking: \(state.tracking)")
             } else if state.mode == .street {
@@ -433,6 +465,7 @@ struct ContentView: View {
 
     private func lookInfo() -> [String: String] {
         ["scale": state.scale?.rawValue ?? "none", "city": state.cityText, "pointing": state.pointText,
+         "fit": state.fitText, "setback": String(format: "%.2f", state.fitSetback),
          "mode": state.mode.rawValue, "tracking": state.tracking, "site": state.site,
          "caterpillar": "\(state.trailCount) · \(streetText)", "follower": "\(state.follower)",
          "body": state.body, "placement": state.placement.rawValue, "size": "\(state.size)",
@@ -552,6 +585,12 @@ struct ARViewContainer: UIViewRepresentable {
             DispatchQueue.main.async { state.cardLines = lines; if let colour { state.cardColour = colour } }
         }
         state.city.onBadge = { text, level in DispatchQueue.main.async { state.cityBadge = text; state.cityBadgeLevel = level } }
+        state.fit.city = state.city
+        state.fit.look = state.look
+        state.fit.onStatus = { text in
+            DispatchQueue.main.async { state.fitText = text; if state.fitOn != state.fit.on { state.fitOn = state.fit.on } }
+        }
+        state.city.onReset = { state.fit.clear() }
         state.runMode = { [weak c] m in c?.run(m) }
         state.pauseAll = { [weak c] in c?.pause() }
         state.splat.arView = arView
@@ -690,6 +729,7 @@ struct ARViewContainer: UIViewRepresentable {
             if mode == .city, let frame = arView?.session.currentFrame {
                 state.city.linesVisible = state.cityLines
                 state.city.blocksVisible = state.cityBlocks
+                state.fit.setback = state.fitSetback
                 state.city.tick(camera: frame.camera.transform)
             }
             guard mode == .street, let frame = arView?.session.currentFrame else { return }

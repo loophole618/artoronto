@@ -428,7 +428,7 @@ enum CityModel {
            var m = try? CustomMaterial(surfaceShader: CustomMaterial.SurfaceShader(named: "zoneBlockSurface", in: lib),
                                        lightingModel: .lit) {
             m.baseColor = .init(tint: colour)
-            m.custom.value = SIMD4<Float>(emissive, 0, 0, 0)
+            m.custom.value = SIMD4<Float>(0, 1000, 0, emissive)   // xyz = camera (set per frame), w = emissive
             m.blending = .transparent(opacity: .init(floatLiteral: opacity))
             m.faceCulling = cull
             return m
@@ -440,6 +440,23 @@ enum CityModel {
         m.blending = .transparent(opacity: .init(floatLiteral: opacity))
         m.faceCulling = cull
         return m
+    }
+
+    /// Tells every fading zone material under `root` where the camera is (world space).
+    static func setCamera(_ cam: SIMD3<Float>, under root: Entity) {
+        for child in root.children {
+            if let model = child as? ModelEntity, var comp = model.model {
+                var changed = false
+                comp.materials = comp.materials.map { (m: RealityKit.Material) -> RealityKit.Material in
+                    guard var c = m as? CustomMaterial else { return m }
+                    c.custom.value = SIMD4<Float>(cam.x, cam.y, cam.z, c.custom.value.w)
+                    changed = true
+                    return c
+                }
+                if changed { model.model = comp }
+            }
+            setCamera(cam, under: child)
+        }
     }
 
     /// The colour group a zone falls in (one mesh per group for the zone blocks).
@@ -634,6 +651,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         let centre: SIMD2<Float>
     }
     private var chunks: [Chunk] = []
+    private var lastFadeCamera = SIMD3<Float>(repeating: .infinity)
     private var lastLoadAt: SIMD2<Float>?
 
     private let location = CLLocationManager()
@@ -887,6 +905,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         e.addChild(l)
         e.addChild(b)
         root.addChild(e)
+        lastFadeCamera = SIMD3<Float>(repeating: .infinity)
         let centre = fresh.map { $0.point }.reduce(SIMD2<Float>(0, 0), +) / Float(fresh.count)
         chunks.append(Chunk(entity: e, lines: l, blocks: b, ids: Set(fresh.map { $0.id }), centre: centre))
     }
@@ -966,6 +985,11 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         let lo = anchor.convert(position: o, from: nil)
         let ld = simd_normalize(anchor.convert(direction: d, from: nil))
         let now = CACurrentMediaTime()
+        if simd_distance(o, lastFadeCamera) > 0.25 {
+            lastFadeCamera = o
+            for c in chunks { CityModel.setCamera(o, under: c.blocks) }
+            if let highlight { CityModel.setCamera(o, under: highlight) }
+        }
         guard now - lastTick > 0.1 else { return }
         lastTick = now
 
@@ -993,6 +1017,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
             highlight?.removeFromParent(); highlight = nil
             if let i = pointed {
                 let h = CityModel.highlight(lots[i])
+                CityModel.setCamera(o, under: h)
                 root.addChild(h)
                 highlight = h
             } else {

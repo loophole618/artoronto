@@ -218,8 +218,10 @@ try {
         $told = $false
         while (-not $device -and (Get-Date) -lt $deadline) {
             $items = @(Get-All $combo $CT::ListItem | ForEach-Object { $_.Current.Name } | Where-Object { $_ -and $_ -notmatch 'no devices' })
-            $wifi = $items | Where-Object { $_ -match '@Wi-Fi' }
-            $cable = $items | Where-Object { $_ -notmatch '@Wi-Fi' }
+            # @() keeps each a list: one name each is a plain string, and string + string glued
+            # "…@USB" and "…@Wi-Fi" into one name when the phone was on the cable AND Wi-Fi.
+            $wifi = @($items | Where-Object { $_ -match '@Wi-Fi' })
+            $cable = @($items | Where-Object { $_ -notmatch '@Wi-Fi' })
             $device = if ($Usb) { @($cable + $wifi)[0] } else { @($wifi + $cable)[0] }
             if (-not $device) {
                 if (-not $told) { Write-Host "  waiting for the phone (wake it on the home Wi-Fi; if it was asleep, turn its Wi-Fi off and on)"; $told = $true }

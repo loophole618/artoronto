@@ -107,6 +107,7 @@ final class FitLayer {
         on = false
         placed?.removeFromParent(); placed = nil
         timer?.invalidate(); timer = nil
+        city?.hideUnder(nil)
         refresh()
     }
 
@@ -288,6 +289,13 @@ final class FitLayer {
         let wall = SIMD3<Float>(front.mid.x, 0, -front.mid.y) - n * setback
         placed?.orientation = q
         placed?.position = wall - q.act(anchor)
+        // the footprint (model bounds turned onto the lot) tells the city which zoning blocks to set aside
+        let b = model.visualBounds(relativeTo: model)
+        let corners = [(b.min.x, b.min.z), (b.max.x, b.min.z), (b.max.x, b.max.z), (b.min.x, b.max.z)]
+        city.hideUnder(corners.map { c -> SIMD2<Float> in
+            let w = wall + q.act(SIMD3<Float>(c.0, 0, c.1) - anchor)
+            return SIMD2<Float>(w.x, -w.z)
+        })
         refresh()
     }
 }

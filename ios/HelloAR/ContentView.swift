@@ -132,34 +132,33 @@ struct ContentView: View {
 
             if state.scale == .city {
                 Reticle().frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea().allowsHitTesting(false)
-                VStack(spacing: 8) {
-                    PlacementBadge(text: state.cityBadge, level: state.cityBadgeLevel)
-                    if !state.cardLines.isEmpty {
-                        LotCard(lines: state.cardLines, colour: Color(uiColor: state.cardColour))
-                    }
-                }
-                .frame(maxHeight: .infinity, alignment: .top)
-                .padding(.top, 58)
-                .padding(.horizontal, 16)
-                .allowsHitTesting(false)
             }
 
             if state.scale == nil {
                 ScaleChooser { choose($0) }
             } else {
+            // Everything sits at the bottom, controls lowest, so the upper screen is clear for looking
+            // (David, 2026-11-29). Top to bottom: lot card, badge, HUD, LOOK bar + panel toggle, controls.
             VStack(alignment: .trailing, spacing: 8) {
-                if state.panelOpen {
-                    controls
-                    hud
-                }
-                LookBar(look: state.look, app: "artoronto", fps: state.liveFPS, info: lookInfo) { done in
-                    if let v = state.arView {
-                        v.snapshot(saveToHDR: false) { image in
-                            state.splat.captureOverlay { overlay in done(SplatProbe.compose(image, overlay)) }
+                if state.scale == .city {
+                    VStack(spacing: 6) {
+                        if !state.cardLines.isEmpty {
+                            LotCard(lines: state.cardLines, colour: Color(uiColor: state.cardColour))
                         }
-                    } else { done(nil) }
+                        PlacementBadge(text: state.cityBadge, level: state.cityBadgeLevel)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .allowsHitTesting(false)
                 }
-                HStack(spacing: 8) {
+                if state.panelOpen { hud }
+                HStack(alignment: .top, spacing: 8) {
+                    LookBar(look: state.look, app: "artoronto", fps: state.liveFPS, info: lookInfo) { done in
+                        if let v = state.arView {
+                            v.snapshot(saveToHDR: false) { image in
+                                state.splat.captureOverlay { overlay in done(SplatProbe.compose(image, overlay)) }
+                            }
+                        } else { done(nil) }
+                    }
                     if !state.panelOpen && state.scale == .pet && state.dragonMode != .off {
                         TalkButton(sky: state.sky, compact: true, begin: beginTalk, end: endTalk)
                     }
@@ -171,9 +170,10 @@ struct ContentView: View {
                             .background(.black.opacity(0.45), in: Circle())
                     }
                 }
+                if state.panelOpen { controls }
             }
             .padding(.horizontal, 12)
-            .padding(.bottom, 16)
+            .padding(.bottom, 2)
             }
 
             if let loupe = state.loupe {

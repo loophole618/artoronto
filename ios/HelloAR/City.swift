@@ -687,13 +687,59 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     private struct Chunk {
         let entity: Entity
         let lines: Entity
-        let blocks: Entity
+        var blocks: Entity
         let ids: Set<Int>
         let centre: SIMD2<Float>
     }
     private var chunks: [Chunk] = []
     /// Holds a building test-fitted on a lot (FitLayer), in the lots' frame; emptied when the origin changes.
     let fitHolder = Entity()
+    /// Lots under the FIT building. Their zoning blocks and address faces step aside, so the building
+    /// shows in its own colours instead of through a tinted block (David, 2026-11-29: the yellow R block
+    /// turned the fourplex olive). The rest of the street keeps its colours for context.
+    private var underFit: Set<Int> = []
+
+    /// One chunk's zoning blocks with their address faces.
+    private func blocksEntity(_ shown: [CityLot]) -> Entity {
+        let b = CityModel.blocks(shown)
+        b.addChild(CityModel.addressFaces(shown, neighbours: lots))
+        b.isEnabled = blocksVisible
+        return b
+    }
+
+    /// The FIT building's footprint (lots' frame, x east / y north), or nil when it is taken away.
+    /// A lot is under it when any point of a grid laid over the footprint (inset a little, so a
+    /// neighbour the wall only grazes keeps its block) falls inside one of the lot's rings.
+    func hideUnder(_ footprint: [SIMD2<Float>]?) {
+        var ids = Set<Int>()
+        if let f = footprint, f.count == 4 {
+            let n = 12
+            var samples: [SIMD2<Float>] = []
+            for i in 0...n {
+                for j in 0...n {
+                    let u = 0.04 + 0.92 * Float(i) / Float(n), v = 0.04 + 0.92 * Float(j) / Float(n)
+                    let a = f[0] + (f[1] - f[0]) * u, b = f[3] + (f[2] - f[3]) * u
+                    samples.append(a + (b - a) * v)
+                }
+            }
+            for lot in lots where lot.rings.contains(where: { r in samples.contains { Geo.contains(r, $0) } }) {
+                ids.insert(lot.id)
+            }
+        }
+        guard ids != underFit else { return }
+        let changed = ids.symmetricDifference(underFit)
+        underFit = ids
+        for i in chunks.indices where !chunks[i].ids.isDisjoint(with: changed) {
+            let shown = lots.filter { chunks[i].ids.contains($0.id) && !ids.contains($0.id) }
+            chunks[i].blocks.removeFromParent()
+            let b = blocksEntity(shown)
+            chunks[i].entity.addChild(b)
+            chunks[i].blocks = b
+        }
+        lastFadeCamera = SIMD3<Float>(repeating: .infinity)   // the near fade re-reaches the new blocks
+        // the pointed lot is picked afresh next frame, so its highlight goes or comes back to match
+        if let i = pointed, changed.contains(lots[i].id) { highlight?.removeFromParent(); highlight = nil; pointed = nil }
+    }
 
     /// SELECT / DESELECT: lots assembled into one site for FIT. Kept as copies (not indices), so the
     /// selection survives lots loading and dropping as you walk; cleared when the origin changes.
@@ -967,6 +1013,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         onReset?()
         pins = []; pendingMap = nil; pinStep = .none
         selection = []; selectionMarks.children.removeAll(); selectionMarks.removeFromParent()
+        underFit = []
         selectionChanged()
         pinMarks.children.removeAll(); pinMarks.removeFromParent(); pendingMark = nil
         pinSay("", .none)
@@ -1008,9 +1055,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         let e = Entity()
         let l = CityModel.lines(fresh)
         l.isEnabled = linesVisible
-        let b = CityModel.blocks(fresh)
-        b.addChild(CityModel.addressFaces(fresh, neighbours: lots))
-        b.isEnabled = blocksVisible
+        let b = blocksEntity(fresh.filter { !underFit.contains($0.id) })
         e.addChild(l)
         e.addChild(b)
         root.addChild(e)
@@ -1134,10 +1179,12 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
             pointed = best?.i
             highlight?.removeFromParent(); highlight = nil
             if let i = pointed {
-                let h = CityModel.highlight(lots[i])
-                CityModel.setCamera(o, under: h)
-                root.addChild(h)
-                highlight = h
+                if !underFit.contains(lots[i].id) {   // no bright block over the FIT building; the card still shows
+                    let h = CityModel.highlight(lots[i])
+                    CityModel.setCamera(o, under: h)
+                    root.addChild(h)
+                    highlight = h
+                }
             } else {
                 card([], nil)
             }

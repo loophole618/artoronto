@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Downtown layouts for CITY's FIT, computed by Skyewriter's own code: Skyhook.Core's
+    DowntownLayout.Build and BlockPlacement.ForBox (plain net10.0, no Revit). Referenced from the
+    sibling skyhook-skyewriter clone, read-only; nothing here changes it. See Program.cs.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\skyhook-skyewriter\Skyhook.Core\Skyhook.Core.csproj" />
+  </ItemGroup>
+
+</Project>

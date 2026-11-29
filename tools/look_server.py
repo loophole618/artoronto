@@ -24,8 +24,8 @@ MAX_BYTES = 20 * 1024 * 1024
 FIT = ROOT / "field-tests" / "fit"
 PALETTE_SEEN: set[str] = set()
 FIT_FILES = {"model.usdz": "model/vnd.usdz+zip", "palette.json": "application/json"}
-# Skyewriter's block skins (tools/skins_to_usdz.py): skins/skins.json and skins/DT_<block>.usdz only.
-SKIN_NAME = re.compile(r"skins/(skins\.json|DT_[A-Z]{3}-[A-Z0-9]{1,2}\.usdz)")
+# Skyewriter's block skins (tools/skins_to_usdz.py) and layouts (tools/layouts): skins/{skins,layouts}.json, skins/DT_<block>.usdz.
+SKIN_NAME = re.compile(r"skins/(skins\.json|layouts\.json|DT_[A-Z]{3}-[A-Z0-9]{1,2}\.usdz)")
 
 
 def write(path, data):

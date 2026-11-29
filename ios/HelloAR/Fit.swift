@@ -199,7 +199,7 @@ final class FitLayer {
     /// model (David, 2026-11-29). Once down it is all kept in Documents and works off Wi-Fi.
     func prefetch() {
         fetchFromStudio(force: true)
-        stack.fetch()
+        stack.fetch(loud: true)
     }
 
     private func loadModel() {
@@ -229,8 +229,14 @@ final class FitLayer {
 
     private func startPolling() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.fetchFromStudio(force: false) }
+        // the skins too, until they are on the phone: the first fetch (when the studio appears) can be missed
+        // (build 55, 2026-11-29: the fourplex came down, the skins were never asked for)
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            self?.fetchFromStudio(force: false)
+            if self?.stack.ready == false { self?.stack.fetch() }
+        }
         fetchFromStudio(force: false)
+        if !stack.ready { stack.fetch() }
     }
 
     /// Reads the palette from the studio; a new colour applies at once, a new model (sha256) downloads.

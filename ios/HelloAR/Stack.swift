@@ -158,13 +158,20 @@ final class SkinStack {
     // MARK: fetching from the studio
 
     /// Brings down the manifest, every skin that is missing or changed (sha256), then the layouts.
-    func fetch() {
+    /// `loud`: say on the fit line when the studio can't be reached (asked for; the background retry is quiet).
+    func fetch(loud: Bool = false) {
         guard let look, !fetching else { return }
         fetching = true
         look.get("/fit/skins/skins.json") { [weak self] data in
             guard let self else { return }
-            guard let data, let m = try? JSONDecoder().decode(SkinManifest.self, from: data) else {
+            guard let data else {
                 self.fetching = false
+                if loud { self.onStatus?("skins: the studio didn't answer (home Wi-Fi, studio receiver on?)") }
+                return
+            }
+            guard let m = try? JSONDecoder().decode(SkinManifest.self, from: data) else {
+                self.fetching = false
+                if loud { self.onStatus?("skins: the studio's skins.json doesn't read") }
                 return
             }
             let want = m.skins.filter { s in

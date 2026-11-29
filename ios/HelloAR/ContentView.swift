@@ -31,6 +31,11 @@ final class AppState: ObservableObject {
     @Published var fitOn = false
     @Published var fitText = "off"
     @Published var fitSetback: Float = 4.5
+    /// NIGHT (GPS + compass) and PINS: placing the lots by hand when Apple can't localize (City.swift).
+    @Published var cityNight = false
+    @Published var pinPrompt = ""
+    @Published var pinStep = CityLayer.PinStep.none
+    @Published var pinCount = 0
 
     @Published var tracking = "starting…"
     @Published var trailing = false
@@ -253,6 +258,29 @@ struct ContentView: View {
 
     private var cityControls: some View {
         VStack(spacing: 8) {
+            if !state.pinPrompt.isEmpty {
+                Text(state.pinPrompt)
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.yellow.opacity(state.pinStep == .none ? 0.0 : 0.35), in: RoundedRectangle(cornerRadius: 10))
+                    .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+            }
+            HStack(spacing: 8) {
+                if state.pinStep == .none {
+                    button(state.cityNight ? "🌙 NIGHT ✓" : "🌙 NIGHT", state.cityNight ? .purple : .gray) {
+                        if state.cityNight { state.city.apple() } else { state.city.night() }
+                    }
+                    button(state.pinCount > 0 ? "📌 PIN \(state.pinCount)" : "📌 PIN", state.pinCount > 0 ? .yellow : .gray,
+                           text: state.pinCount > 0 ? .black : .white) { state.city.beginPin() }
+                } else {
+                    if state.pinStep == .world {
+                        button("I'M HERE", .yellow, text: .black) { state.city.pinHere() }
+                    }
+                    button("CANCEL", .gray) { state.city.cancelPin() }
+                }
+            }
             HStack(spacing: 8) {
                 button(state.fitOn ? "🏠 FIT ✓" : "🏠 FIT", state.fitOn ? .green : .gray) { state.fit.toggle() }
                     .frame(width: 96)
@@ -362,6 +390,13 @@ struct ContentView: View {
         Toggle("Lot lines", isOn: $state.cityLines)
         Button("Resync: re-localize and reload here") { state.city.resync() }
         Button("Reload lots around me") { state.city.reload() }
+        Menu("Night / pins") {
+            Button(state.cityNight ? "Back to Apple localization" : "NIGHT: place by GPS + compass") {
+                if state.cityNight { state.city.apple() } else { state.city.night() }
+            }
+            Button("PIN a lot corner") { state.city.beginPin() }
+            Button("Clear pins") { state.city.clearPins() }
+        }
         Menu("Fourplex (FIT)") {
             Button(state.fitOn ? "Take the fourplex away" : "Fit on the lot I'm pointing at") { state.fit.toggle() }
             Button("Setback back to 4.5 m") { state.fitSetback = 4.5 }
@@ -466,6 +501,7 @@ struct ContentView: View {
     private func lookInfo() -> [String: String] {
         ["scale": state.scale?.rawValue ?? "none", "city": state.cityText, "pointing": state.pointText,
          "fit": state.fitText, "setback": String(format: "%.2f", state.fitSetback),
+         "night": "\(state.cityNight)", "pins": "\(state.pinCount)", "pinPrompt": state.pinPrompt,
          "mode": state.mode.rawValue, "tracking": state.tracking, "site": state.site,
          "caterpillar": "\(state.trailCount) · \(streetText)", "follower": "\(state.follower)",
          "body": state.body, "placement": state.placement.rawValue, "size": "\(state.size)",
@@ -591,6 +627,10 @@ struct ARViewContainer: UIViewRepresentable {
             DispatchQueue.main.async { state.fitText = text; if state.fitOn != state.fit.on { state.fitOn = state.fit.on } }
         }
         state.city.onReset = { state.fit.clear() }
+        state.city.onPin = { text, step, count in
+            DispatchQueue.main.async { state.pinPrompt = text; state.pinStep = step; state.pinCount = count }
+        }
+        state.city.onNight = { night in DispatchQueue.main.async { state.cityNight = night } }
         state.runMode = { [weak c] m in c?.run(m) }
         state.pauseAll = { [weak c] in c?.pause() }
         state.splat.arView = arView
@@ -730,7 +770,7 @@ struct ARViewContainer: UIViewRepresentable {
                 state.city.linesVisible = state.cityLines
                 state.city.blocksVisible = state.cityBlocks
                 state.fit.setback = state.fitSetback
-                state.city.tick(camera: frame.camera.transform)
+                state.city.tick(camera: frame.camera.transform, light: frame.lightEstimate.map { Float($0.ambientIntensity) })
             }
             guard mode == .street, let frame = arView?.session.currentFrame else { return }
 
@@ -1027,6 +1067,11 @@ struct ARViewContainer: UIViewRepresentable {
             guard let arView else { return }
             if !state.placer.nudging, touchesDragon(gesture.location(in: arView)) {
                 state.dragon.boop()
+                return
+            }
+            if mode == .city {
+                // while pinning, a tap marks the spot (on the drawing, then in the street)
+                if state.city.pinStep != .none { state.city.pinTap(at: gesture.location(in: arView)) }
                 return
             }
             guard mode == .street else { return }

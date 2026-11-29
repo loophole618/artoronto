@@ -675,6 +675,30 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     private var chunks: [Chunk] = []
     /// Holds a building test-fitted on a lot (FitLayer), in the lots' frame; emptied when the origin changes.
     let fitHolder = Entity()
+
+    // NIGHT and PINS: placing the lots by hand when Apple can't see the street (David, 2026-11-28:
+    // "the sync wasn't working very good at night"). See the PINS section below for the reasoning.
+    enum PinStep { case none, overlay, world }
+    private(set) var pinStep = PinStep.none
+    /// Each pin: the same spot on the drawing (root frame, i.e. lot metres) and in the street (anchor frame).
+    private var pins: [(map: SIMD3<Float>, real: SIMD3<Float>)] = []
+    private var pendingMap: SIMD3<Float>?
+    private let pinMarks = Entity()
+    private var pendingMark: Entity?
+    /// Prompt for the screen, the step, and how many pins hold.
+    var onPin: ((String, PinStep, Int) -> Void)?
+    /// true in NIGHT (GPS + compass), false with Apple localization.
+    var onNight: ((Bool) -> Void)?
+    private var geoStartedAt: CFTimeInterval = 0
+    private var geoBadgeBase = ("", 0)
+    /// ARKit's ambient light estimate, lumens (about 1000 = a well-lit scene). Shown on the HUD so the
+    /// dark threshold can be calibrated on a night walk.
+    private var ambient: Float?
+    private var lastLightText: CFTimeInterval = 0
+    /// A guess, to calibrate: below this the badge says "too dark" rather than "not localized yet".
+    static let darkLumens: Float = 350
+    /// Apple gets this long to localize before the badge offers NIGHT.
+    static let offerNightAfter: CFTimeInterval = 30
     var onReset: (() -> Void)?
     private var lastFadeCamera = SIMD3<Float>(repeating: .infinity)
     private var lastLoadAt: SIMD2<Float>?
@@ -765,14 +789,20 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         DispatchQueue.main.async { self.onBadge?(text, level) }
     }
 
-    private func refreshStatus() { status("Toronto · \(placeText) · \(countText)") }
+    private func refreshStatus() {
+        let light = ambient.map { String(format: " · light %.0f lm", $0) } ?? ""
+        let pinned = pins.isEmpty ? "" : " · \(pins.count) pin\(pins.count == 1 ? "" : "s")"
+        status("Toronto · \(placeText)\(pinned) · \(countText)\(light)")
+    }
 
     private func startGeo() {
         guard let arView else { return }
         mode = "geo"
         localized = false
+        geoStartedAt = CACurrentMediaTime()
+        onNight?(false)
         let config = ARGeoTrackingConfiguration()
-        config.planeDetection = [.horizontal]
+        config.planeDetection = [.horizontal, .vertical]
         arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
         placeText = "Apple anchor, initializing…"
         badge("LOCALIZING… point at the buildings", 1)
@@ -783,9 +813,12 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     private func startCompass(_ reason: String) {
         guard let arView else { return }
         mode = "compass"
+        onNight?(true)
         let config = ARWorldTrackingConfiguration()
-        config.planeDetection = [.horizontal]
+        config.planeDetection = [.horizontal, .vertical]
         config.worldAlignment = .gravityAndHeading
+        // LiDAR depth works without light, so a pin's street tap can be measured in the dark
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { config.frameSemantics.insert(.sceneDepth) }
         arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
         placeText = "GPS + compass (\(reason))"
         badge("APPROXIMATE · GPS + compass", 3)
@@ -824,12 +857,27 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         }
         switch s.state {
         case .localized where s.accuracy == .low:
-            badge("LOCALIZED · accuracy low: face the house fronts, or RESYNC", 2)
-        case .localized: badge("LOCALIZED ✓ · accuracy \(acc)", 2)
-        case .notAvailable: badge("NO APPLE ANCHORS HERE", 4)
-        default: badge("LOCALIZING… \(hint)", 1)
+            geoBadgeBase = ("LOCALIZED · accuracy low: face the house fronts, RESYNC, or 📌 PIN", 2)
+        case .localized: geoBadgeBase = ("LOCALIZED ✓ · accuracy \(acc)", 2)
+        case .notAvailable: geoBadgeBase = ("NO APPLE ANCHORS HERE · 🌙 NIGHT places by GPS + compass", 4)
+        default: geoBadgeBase = ("LOCALIZING… \(hint)", 1)
         }
+        updateGeoBadge()
         refreshStatus()
+    }
+
+    /// Apple's own state, or, once it has had `offerNightAfter` seconds and still not localized, the
+    /// NIGHT offer (saying "too dark" when the light estimate is low).
+    private func updateGeoBadge() {
+        guard mode == "geo" else { return }
+        var (text, level) = geoBadgeBase
+        if text.isEmpty { return }
+        if !localized && CACurrentMediaTime() - geoStartedAt > Self.offerNightAfter {
+            let dark = (ambient ?? 1000) < Self.darkLumens
+            text = (dark ? "TOO DARK FOR APPLE'S MATCH" : "NOT LOCALIZED YET") + " · tap 🌙 NIGHT, then 📌 PIN"
+            level = 3
+        }
+        badge(text, level)
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
@@ -891,6 +939,9 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         anchor = nil; geoAnchor = nil; root = nil; chunks = []; lastLoadAt = nil; highlight = nil; pointed = nil
         fitHolder.removeFromParent()
         onReset?()
+        pins = []; pendingMap = nil; pinStep = .none
+        pinMarks.children.removeAll(); pinMarks.removeFromParent(); pendingMark = nil
+        pinSay("", .none)
         card([], nil)
     }
 
@@ -901,6 +952,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         let r = Entity()
         root = r
         r.addChild(fitHolder)
+        r.addChild(pinMarks)
         addChunk(lots)
         lastLoadAt = SIMD2<Float>(0, 0)   // the first load was centred on the origin
         if mode == "geo" {
@@ -992,7 +1044,8 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
 
     /// GPS + compass: put the origin where the best fix so far says it is, relative to the phone.
     private func compassPlace(_ fix: CLLocation) {
-        guard let anchor, let origin, let cam = arView?.session.currentFrame?.camera.transform,
+        // pins outrank GPS: once the lots are pinned to the street, a better fix mustn't drag them off
+        guard pins.isEmpty, let anchor, let origin, let cam = arView?.session.currentFrame?.camera.transform,
               fix.horizontalAccuracy < compassAccuracy * 0.8 else { return }
         compassAccuracy = fix.horizontalAccuracy
         let k = CityData.metresPerDegree(fix.coordinate.latitude)
@@ -1006,13 +1059,20 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     }
 
     /// Each frame: cast the phone's line of sight through the lots and highlight the first one it meets.
-    func tick(camera: simd_float4x4) {
-        guard running, let anchor, let root, !lots.isEmpty else { return }
+    func tick(camera: simd_float4x4, light: Float? = nil) {
+        guard running, anchor != nil, let root, !lots.isEmpty else { return }
         let o = SIMD3<Float>(camera.columns.3.x, camera.columns.3.y, camera.columns.3.z)
         let d = -SIMD3<Float>(camera.columns.2.x, camera.columns.2.y, camera.columns.2.z)
-        let lo = anchor.convert(position: o, from: nil)
-        let ld = simd_normalize(anchor.convert(direction: d, from: nil))
+        // the lots' own frame: the anchor, plus any correction the pins put on root
+        let lo = root.convert(position: o, from: nil)
+        let ld = simd_normalize(root.convert(direction: d, from: nil))
         let now = CACurrentMediaTime()
+        if let light { ambient = light }
+        if now - lastLightText > 2 {
+            lastLightText = now
+            refreshStatus()
+            updateGeoBadge()
+        }
         if simd_distance(o, lastFadeCamera) > 0.25 {
             lastFadeCamera = o
             for c in chunks { CityModel.setCamera(o, under: c.blocks) }
@@ -1022,6 +1082,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         lastTick = now
 
         if mode == "geo" && !localized {
+            updateGeoBadge()
             if pointed != nil { highlight?.removeFromParent(); highlight = nil; pointed = nil; card([], nil) }
             if now - lastPointText > 0.5 {
                 lastPointText = now
@@ -1062,6 +1123,212 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
                 card(lots[i].lines + [String(format: "%.0f m away", pointedT)], CityModel.colour(lots[i].zone))
             }
         }
+    }
+
+    // MARK: NIGHT and PINS
+    //
+    // Why Apple's localization fails at night: LOCALIZED comes from matching the camera image against
+    // Apple's street imagery, which was captured in daylight. After dark there is less to see, and what
+    // the camera does see (lit windows, glare, a black sky where the rooflines were) doesn't look like
+    // the reference, so it localizes slowly, at low accuracy, or not at all. GPS alone is 5-10 m out.
+    //
+    // NIGHT falls back to GPS + compass (world tracking aligned to gravity and heading). That leaves two
+    // separate errors, and each pin fixes one:
+    //   - position: GPS is off by metres. PIN 1 (one known spot) moves the lots onto it, and sets the
+    //     ground height from the real ground.
+    //   - heading: the compass is off by degrees, worst near cars and steel. PIN 2 (a second spot, 5 m+
+    //     from the first) turns the lots about pin 1 until the line between the pins matches.
+    // Two pins are the least that pin a rigid map to the street; a third adds nothing this model can use.
+    //
+    // What to pin: a LOT CORNER, because the lot lines are what's drawn. Toronto's fences and hedges
+    // mostly run on lot lines, and the front lot line usually sits at the back of the sidewalk, so a
+    // fence end at the sidewalk is the best corner you can find in the dark. A tap on the drawing snaps
+    // to the nearest corner (or else lot line) within 2 m.
+    //
+    // Measuring the street spot without light: a tap on the camera view is raycast against what ARKit
+    // knows (LiDAR depth needs no light). If nothing is found there, walk to the spot and press I'M
+    // HERE: the phone's own position, which the motion tracking knows to centimetres over short walks.
+    //
+    // Pins correct `root` inside the anchor; once pinned, GPS stops moving the anchor (a fix "improving"
+    // from 8 m to 5 m would otherwise pull the lots off the street you pinned them to). RESYNC and
+    // leaving NIGHT drop the pins. With Apple localized at low accuracy pins also work, but Apple keeps
+    // refining its anchor underneath, so they hold best in NIGHT.
+
+    private func pinSay(_ text: String, _ step: PinStep) {
+        pinStep = step
+        let count = pins.count
+        DispatchQueue.main.async { self.onPin?(text, step, count) }
+    }
+
+    /// 🌙 NIGHT: place the lots by GPS + compass (the lots already loaded stay); pins do the rest.
+    func night() {
+        guard running else { return }
+        guard mode != "compass" else { return pinSay("already in NIGHT · 📌 PIN a lot corner", .none) }
+        startCompass("night: by hand")
+        pinSay("NIGHT · lots placed by GPS + compass · now 📌 PIN a lot corner you can find", .none)
+    }
+
+    /// Back from NIGHT to Apple localization, starting over from here.
+    func apple() {
+        guard running, mode == "compass" else { return }
+        removeAnchor()
+        lots = []; origin = nil
+        generation += 1
+        fetching = false
+        startGeo()
+        if let fix = bestFix { fetch(around: fix.coordinate) }
+    }
+
+    /// 📌 PIN: step 1, tap the drawing.
+    func beginPin() {
+        guard running, root != nil, !lots.isEmpty else { return pinSay("no lots yet", .none) }
+        if mode == "geo" && !localized { return pinSay("Apple hasn't localized here: tap 🌙 NIGHT first, then 📌 PIN", .none) }
+        if pins.count >= 2 {
+            // a fresh pair, starting from the fit the last pair left
+            pins = []
+            pinMarks.children.removeAll()
+        }
+        pinStep = .overlay
+        pinSay("PIN \(pins.count + 1): tap a LOT CORNER on the drawing that you can find in the street (a fence end at the sidewalk is best)", .overlay)
+    }
+
+    func cancelPin() {
+        pendingMap = nil
+        pendingMark?.removeFromParent(); pendingMark = nil
+        pinSay(pins.isEmpty ? "" : "\(pins.count) pin\(pins.count == 1 ? "" : "s") holding", .none)
+    }
+
+    /// Drops the pins: the lots go back to where GPS + compass (or Apple) put them.
+    func clearPins() {
+        cancelPin()
+        pins = []
+        pinMarks.children.removeAll()
+        root?.transform = .identity
+        compassAccuracy = .infinity
+        if mode == "compass", let f = bestFix { compassPlace(f) }
+        pinSay("pins cleared", .none)
+        refreshStatus()
+    }
+
+    /// A tap on the screen while pinning: step 1 picks the spot on the drawing, step 2 the spot in the street.
+    func pinTap(at p: CGPoint) {
+        guard let arView, let root, let ray = arView.ray(through: p) else { return }
+        switch pinStep {
+        case .none:
+            return
+        case .overlay:
+            let o = root.convert(position: ray.origin, from: nil)
+            let d = root.convert(direction: ray.direction, from: nil)
+            guard d.y < -0.02 else { return pinSay("tap lower: on the ground, where the lot lines are drawn", .overlay) }
+            let g = o + d * (-o.y / d.y)
+            let (q, what) = snap(SIMD2(g.x, -g.z))
+            if let first = pins.first, pins.count == 1,
+               simd_distance(SIMD2(first.map.x, first.map.z), SIMD2(q.x, -q.y)) < 5 {
+                return pinSay("PIN 2 must be 5 m or more from pin 1 (to fix the heading): tap a farther corner", .overlay)
+            }
+            pendingMap = CityModel.p3(q, 0)
+            pendingMark?.removeFromParent()
+            let m = Self.pinMark(UIColor.systemYellow)
+            m.position = CityModel.p3(q, 0)
+            pinMarks.addChild(m)
+            pendingMark = m
+            pinSay("PIN \(pins.count + 1) on the \(what) (yellow) · now tap THAT SPOT in the camera, or walk to it and press I'M HERE", .world)
+        case .world:
+            let hits = arView.raycast(from: p, allowing: .estimatedPlane, alignment: .any)
+            guard let hit = hits.first else {
+                return pinSay("no depth there: tap the spot again, a bit closer, or walk to it and press I'M HERE", .world)
+            }
+            let c = hit.worldTransform.columns.3
+            setPin(real: SIMD3(c.x, c.y, c.z), how: "tapped")
+        }
+    }
+
+    /// I'M HERE: the street spot is under the phone (motion tracking knows where the phone is, even in the dark).
+    func pinHere() {
+        guard pinStep == .world, let arView, let cam = arView.session.currentFrame?.camera.transform else { return }
+        let phone = SIMD3<Float>(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
+        // the ground under the phone if ARKit has it, else the usual holding height
+        let down = ARRaycastQuery(origin: phone, direction: SIMD3(0, -1, 0), allowing: .estimatedPlane, alignment: .horizontal)
+        let ground = arView.session.raycast(down).first.map { $0.worldTransform.columns.3.y } ?? (phone.y - Self.phoneHeight)
+        setPin(real: SIMD3(phone.x, ground, phone.z), how: "stood on")
+    }
+
+    /// The nearest lot corner within 2 m of a ground point (lot metres), else the nearest point on a lot line within 2 m.
+    private func snap(_ g: SIMD2<Float>) -> (SIMD2<Float>, String) {
+        var corner: (SIMD2<Float>, Float)?
+        var line: (SIMD2<Float>, Float)?
+        for lot in lots {
+            for ring in lot.rings {
+                guard let f = ring.first, simd_distance(f, g) < 150 else { continue }
+                for i in ring.indices {
+                    let a = ring[i], b = ring[(i + 1) % ring.count]
+                    let da = simd_distance(a, g)
+                    if da < (corner?.1 ?? 2) { corner = (a, da) }
+                    let e = b - a
+                    let t = max(0, min(1, simd_dot(g - a, e) / max(simd_dot(e, e), 1e-6)))
+                    let q = a + e * t, dq = simd_distance(q, g)
+                    if dq < (line?.1 ?? 2) { line = (q, dq) }
+                }
+            }
+        }
+        if let c = corner { return (c.0, "lot corner") }
+        if let l = line { return (l.0, "lot line") }
+        return (g, "ground (no lot line within 2 m)")
+    }
+
+    private func setPin(real world: SIMD3<Float>, how: String) {
+        guard let anchor, let root, let map = pendingMap else { return }
+        let real = anchor.convert(position: world, from: nil)
+        let before = root.transform
+        pins.append((map, real))
+        pendingMap = nil
+        pendingMark?.removeFromParent(); pendingMark = nil
+        let m = Self.pinMark(UIColor.systemGreen)
+        m.position = map
+        pinMarks.addChild(m)
+        var text: String
+        if pins.count == 1 {
+            // keep the heading, move the lots so the drawn spot sits on the real one (height included)
+            root.position = real - root.orientation.act(map)
+            let moved = root.position - before.translation
+            text = String(format: "PIN 1 %@ ✓ · lots moved %.1f m, ground %+.1f m · add PIN 2 at another corner 5 m+ away to fix the heading",
+                          how, simd_length(SIMD2(moved.x, moved.z)), moved.y)
+        } else {
+            // turn about pin 1 until the line pin 1 → pin 2 on the drawing lies along the same line in the street
+            let (m1, r1) = pins[0], (m2, r2) = pins[1]
+            let a = m2 - m1, b = r2 - r1
+            let theta = atan2(b.x, b.z) - atan2(a.x, a.z)
+            let q = simd_quatf(angle: theta, axis: SIMD3(0, 1, 0))
+            func yaw(_ r: simd_quatf) -> Float { let v = r.act(SIMD3(0, 0, 1)); return atan2(v.x, v.z) }
+            var turned = (theta - yaw(before.rotation)) * 180 / .pi
+            while turned > 180 { turned -= 360 }
+            while turned < -180 { turned += 360 }
+            root.orientation = q
+            root.position = r1 - q.act(m1)
+            let onMap = simd_length(SIMD2(a.x, a.z)), inStreet = simd_length(SIMD2(b.x, b.z))
+            // the two lengths should agree; a big difference means one pin is on the wrong corner
+            text = String(format: "PIN 2 %@ ✓ · heading corrected %.1f° · pins %.1f m apart on the map, %.1f m in the street%@",
+                          how, abs(turned), onMap, inStreet,
+                          abs(onMap - inStreet) > 1.5 ? " · that's off: one pin may be on the wrong corner" : "")
+        }
+        // the lot list hasn't changed, but where it sits has: let tick() pick again
+        highlight?.removeFromParent(); highlight = nil; pointed = nil
+        lastFadeCamera = SIMD3<Float>(repeating: .infinity)
+        pinSay(text, .none)
+        refreshStatus()
+    }
+
+    /// A pin in the drawing: a thin 3 m pole with a ball on top, unlit so it reads at night.
+    private static func pinMark(_ colour: UIColor) -> Entity {
+        let e = Entity()
+        let mat = UnlitMaterial(color: colour)
+        let pole = ModelEntity(mesh: .generateBox(size: SIMD3(0.05, 3, 0.05)), materials: [mat])
+        pole.position.y = 1.5
+        let ball = ModelEntity(mesh: .generateSphere(radius: 0.15), materials: [mat])
+        ball.position.y = 3
+        e.addChild(pole)
+        e.addChild(ball)
+        return e
     }
 
     /// The lot the phone points at now, with its front edge: where FIT puts a building.

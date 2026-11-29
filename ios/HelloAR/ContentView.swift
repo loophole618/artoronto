@@ -30,6 +30,7 @@ final class AppState: ObservableObject {
     let fit = FitLayer()
     @Published var fitOn = false
     @Published var fitText = "off"
+    @Published var fitChoice: FitChoice?
     @Published var fitSetback: Float = 4.5
     /// SELECT / DESELECT: the assembled site's line ("" = nothing selected) and its lot count.
     @Published var siteText = ""
@@ -132,34 +133,33 @@ struct ContentView: View {
 
             if state.scale == .city {
                 Reticle().frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea().allowsHitTesting(false)
-                VStack(spacing: 8) {
-                    PlacementBadge(text: state.cityBadge, level: state.cityBadgeLevel)
-                    if !state.cardLines.isEmpty {
-                        LotCard(lines: state.cardLines, colour: Color(uiColor: state.cardColour))
-                    }
-                }
-                .frame(maxHeight: .infinity, alignment: .top)
-                .padding(.top, 58)
-                .padding(.horizontal, 16)
-                .allowsHitTesting(false)
             }
 
             if state.scale == nil {
                 ScaleChooser { choose($0) }
             } else {
+            // Everything sits at the bottom, controls lowest, so the upper screen is clear for looking
+            // (David, 2026-11-29). Top to bottom: lot card, badge, HUD, LOOK bar + panel toggle, controls.
             VStack(alignment: .trailing, spacing: 8) {
-                if state.panelOpen {
-                    controls
-                    hud
-                }
-                LookBar(look: state.look, app: "artoronto", fps: state.liveFPS, info: lookInfo) { done in
-                    if let v = state.arView {
-                        v.snapshot(saveToHDR: false) { image in
-                            state.splat.captureOverlay { overlay in done(SplatProbe.compose(image, overlay)) }
+                if state.scale == .city {
+                    VStack(spacing: 6) {
+                        if !state.cardLines.isEmpty {
+                            LotCard(lines: state.cardLines, colour: Color(uiColor: state.cardColour))
                         }
-                    } else { done(nil) }
+                        PlacementBadge(text: state.cityBadge, level: state.cityBadgeLevel)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .allowsHitTesting(false)
                 }
-                HStack(spacing: 8) {
+                if state.panelOpen { hud }
+                HStack(alignment: .top, spacing: 8) {
+                    LookBar(look: state.look, app: "artoronto", fps: state.liveFPS, info: lookInfo) { done in
+                        if let v = state.arView {
+                            v.snapshot(saveToHDR: false) { image in
+                                state.splat.captureOverlay { overlay in done(SplatProbe.compose(image, overlay)) }
+                            }
+                        } else { done(nil) }
+                    }
                     if !state.panelOpen && state.scale == .pet && state.dragonMode != .off {
                         TalkButton(sky: state.sky, compact: true, begin: beginTalk, end: endTalk)
                     }
@@ -171,9 +171,10 @@ struct ContentView: View {
                             .background(.black.opacity(0.45), in: Circle())
                     }
                 }
+                if state.panelOpen { controls }
             }
             .padding(.horizontal, 12)
-            .padding(.bottom, 16)
+            .padding(.bottom, 2)
             }
 
             if let loupe = state.loupe {
@@ -293,6 +294,17 @@ struct ContentView: View {
                 }
                 .padding(6)
                 .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+                // Skyewriter's stack: storeys (cycles 1-4), bays, foundation, porch type. FIT picks them for
+                // the site (most floors under the HT, most bays the frontage takes); these change them.
+                if let c = state.fitChoice {
+                    HStack(spacing: 6) {
+                        button("\(c.storeys) ST ↻", .indigo) { state.fit.cycleStoreys() }
+                        button("− BAY", .gray) { state.fit.addBay(-1) }
+                        button("\(c.bays) BAY +", .gray) { state.fit.addBay(1) }
+                        button(c.foundation == "basement" ? "BSMT" : "GRADE", .brown) { state.fit.toggleFoundation() }
+                        button(c.foundation == "basement" ? "PCH \(c.porch)" : "NO PCH", .teal) { state.fit.cyclePorch() }
+                    }
+                }
             }
             HStack(spacing: 8) {
                 button(state.siteCount > 0 ? "＋ SELECT \(state.siteCount)" : "＋ SELECT", state.siteCount > 0 ? .white : .gray,
@@ -366,12 +378,12 @@ struct ContentView: View {
 
     private var menu: some View {
         Menu {
-            Button("Change scale…") { changeScale() }
             switch state.scale {
             case .city: cityMenu
             case .pet: petMenu
             default: artMenu
             }
+            Button("Change scale…") { changeScale() }
             Menu("More") {
                 Picker("LIVE frames", selection: $state.liveFPS) {
                     Text("LIVE 0.5 / s").tag(0.5)
@@ -387,16 +399,20 @@ struct ContentView: View {
                 .foregroundStyle(.white)
                 .background(Color.blue.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
         }
+        .menuOrder(.priority)   // first items nearest the button, so the scale's own items need no scroll
     }
 
+    // Kept short so it opens without scrolling: the HUD republishes many times a second, which rebuilds
+    // this menu and snaps a scrolled menu back to where it opened, so David couldn't reach the last
+    // item, "Load fourplex from Files…" (2026-11-29). The menu opens upward from the button with the
+    // first items nearest it (.priority), so the fourplex goes first. BLOCKS and LINES are buttons,
+    // so their toggles are gone from here, as is the one-city picker.
     @ViewBuilder private var cityMenu: some View {
-        Picker("City", selection: .constant("Toronto")) {
-            Text("Toronto").tag("Toronto")
+        Menu("Fourplex (FIT)") {
+            Button("Load fourplex from Files…") { state.pick = .fit; state.picking = true }
+            Button("Fetch fourplex from the studio") { state.fit.prefetch() }
+            Button("Setback back to 4.5 m") { state.fitSetback = 4.5 }
         }
-        Toggle("Zoning blocks", isOn: $state.cityBlocks)
-        Toggle("Lot lines", isOn: $state.cityLines)
-        Button("Resync: re-localize and reload here") { state.city.resync() }
-        Button("Reload lots around me") { state.city.reload() }
         Menu("Night / pins") {
             Button(state.cityNight ? "Back to Apple localization" : "NIGHT: place by GPS + compass") {
                 if state.cityNight { state.city.apple() } else { state.city.night() }
@@ -405,11 +421,8 @@ struct ContentView: View {
             Button("Clear pins") { state.city.clearPins() }
         }
         Button("Clear the selected site") { state.city.clearSelection() }
-        Menu("Fourplex (FIT)") {
-            Button(state.fitOn ? "Take the fourplex away" : "Fit on the lot I'm pointing at") { state.fit.toggle() }
-            Button("Setback back to 4.5 m") { state.fitSetback = 4.5 }
-            Button("Load fourplex from Files…") { state.pick = .fit; state.picking = true }
-        }
+        Button("Resync: re-localize and reload here") { state.city.resync() }
+        Button("Reload lots around me") { state.city.reload() }
     }
 
     @ViewBuilder private var petMenu: some View {
@@ -510,7 +523,10 @@ struct ContentView: View {
     private func lookInfo() -> [String: String] {
         ["scale": state.scale?.rawValue ?? "none", "city": state.cityText, "pointing": state.pointText,
          "fit": state.fitText, "setback": String(format: "%.2f", state.fitSetback),
-         "site": state.siteText, "night": "\(state.cityNight)", "pins": "\(state.pinCount)", "pinPrompt": state.pinPrompt,
+         "stack": state.fitChoice.map { "\($0.bays) bays x \($0.storeys) st \($0.foundation), porch \($0.porch)" } ?? "fourplex",
+         // named selected because the key site is the ART scale's site file below, and a dictionary
+         // literal with a repeated key stops the app at runtime (builds 52-54 crashed on LOOK in CITY)
+         "selected": state.siteText, "night": "\(state.cityNight)", "pins": "\(state.pinCount)", "pinPrompt": state.pinPrompt,
          "mode": state.mode.rawValue, "tracking": state.tracking, "site": state.site,
          "caterpillar": "\(state.trailCount) · \(streetText)", "follower": "\(state.follower)",
          "body": state.body, "placement": state.placement.rawValue, "size": "\(state.size)",
@@ -635,6 +651,10 @@ struct ARViewContainer: UIViewRepresentable {
         state.fit.onStatus = { text in
             DispatchQueue.main.async { state.fitText = text; if state.fitOn != state.fit.on { state.fitOn = state.fit.on } }
         }
+        state.fit.onChoice = { c in DispatchQueue.main.async { state.fitChoice = c } }
+        // the building (fourplex, skins, layouts) comes down whenever the studio is in reach
+        state.look.onFound = { state.fit.prefetch() }
+        if state.look.state == "studio found" { state.fit.prefetch() } else { state.fit.report() }   // found before this ran
         state.city.onReset = { state.fit.clear() }
         state.city.onPin = { text, step, count in
             DispatchQueue.main.async { state.pinPrompt = text; state.pinStep = step; state.pinCount = count }

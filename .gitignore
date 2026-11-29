@@ -10,3 +10,7 @@ xcuserdata/
 
 # Field-test photos: private (homes, faces, streets). Kept locally, never pushed.
 field-tests/
+
+# .NET build output (tools/layouts)
+bin/
+obj/

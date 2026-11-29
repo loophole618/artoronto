@@ -14,7 +14,7 @@
 - GET /ping answers "ok".
 Only addresses on the local network are accepted. Stdlib only.
 """
-import base64, datetime, http.server, ipaddress, json, os, pathlib, shutil, subprocess, sys
+import base64, datetime, http.server, ipaddress, json, os, pathlib, re, shutil, subprocess, sys
 
 PORT = 8765
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -22,7 +22,10 @@ INBOX = ROOT / "field-tests" / "inbox"
 INBOX.mkdir(parents=True, exist_ok=True)
 MAX_BYTES = 20 * 1024 * 1024
 FIT = ROOT / "field-tests" / "fit"
+PALETTE_SEEN: set[str] = set()
 FIT_FILES = {"model.usdz": "model/vnd.usdz+zip", "palette.json": "application/json"}
+# Skyewriter's block skins (tools/skins_to_usdz.py) and layouts (tools/layouts): skins/{skins,layouts}.json, skins/DT_<block>.usdz.
+SKIN_NAME = re.compile(r"skins/(skins\.json|layouts\.json|DT_[A-Z]{3}-[A-Z0-9]{1,2}(-uncut)?\.usdz)")
 
 
 def write(path, data):
@@ -56,15 +59,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._reply(403, "local network only")
         if self.path.startswith("/fit/"):
             name = self.path[len("/fit/"):]
-            if name not in FIT_FILES or not (FIT / name).is_file():
+            skin = SKIN_NAME.fullmatch(name)
+            if (name not in FIT_FILES and not skin) or not (FIT / name).is_file():
                 return self._reply(404, "not here")
             data = (FIT / name).read_bytes()
+            kind = FIT_FILES.get(name) or ("application/json" if name.endswith(".json") else "model/vnd.usdz+zip")
             self.send_response(200)
-            self.send_header("Content-Type", FIT_FILES[name])
+            self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(data)
+            # the model is logged every time; the palette (polled every 2 s) once per phone
+            who = self.client_address[0]
+            if name != "palette.json" or who not in PALETTE_SEEN:
+                PALETTE_SEEN.add(who)
+                print(f"FIT sent {name} ({len(data) / 1e6:.1f} MB) to {who}", flush=True)
             return
         self._reply(200, "ok")
 

@@ -31,6 +31,9 @@ final class AppState: ObservableObject {
     @Published var fitOn = false
     @Published var fitText = "off"
     @Published var fitSetback: Float = 4.5
+    /// SELECT / DESELECT: the assembled site's line ("" = nothing selected) and its lot count.
+    @Published var siteText = ""
+    @Published var siteCount = 0
     /// NIGHT (GPS + compass) and PINS: placing the lots by hand when Apple can't localize (City.swift).
     @Published var cityNight = false
     @Published var pinPrompt = ""
@@ -281,18 +284,22 @@ struct ContentView: View {
                     button("CANCEL", .gray) { state.city.cancelPin() }
                 }
             }
-            HStack(spacing: 8) {
-                button(state.fitOn ? "🏠 FIT ✓" : "🏠 FIT", state.fitOn ? .green : .gray) { state.fit.toggle() }
-                    .frame(width: 96)
-                if state.fitOn {
+            if state.fitOn {
+                HStack(spacing: 8) {
                     Text(String(format: "setback %.2f m", state.fitSetback))
                         .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundStyle(.white)
                     Slider(value: $state.fitSetback, in: 0...12, step: 0.25)
                 }
+                .padding(6)
+                .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
             }
-            .padding(state.fitOn ? 6 : 0)
-            .background(.black.opacity(state.fitOn ? 0.45 : 0), in: RoundedRectangle(cornerRadius: 12))
+            HStack(spacing: 8) {
+                button(state.siteCount > 0 ? "＋ SELECT \(state.siteCount)" : "＋ SELECT", state.siteCount > 0 ? .white : .gray,
+                       text: state.siteCount > 0 ? .black : .white) { state.city.select() }
+                button("－ DESELECT", .gray) { state.city.deselect() }
+                button(state.fitOn ? "🏠 FIT ✓" : "🏠 FIT", state.fitOn ? .green : .gray) { state.fit.toggle() }
+            }
             HStack(spacing: 8) {
                 menu
                 button(state.cityBlocks ? "BLOCKS ✓" : "BLOCKS ✗", state.cityBlocks ? .orange : .gray) { state.cityBlocks.toggle() }
@@ -397,6 +404,7 @@ struct ContentView: View {
             Button("PIN a lot corner") { state.city.beginPin() }
             Button("Clear pins") { state.city.clearPins() }
         }
+        Button("Clear the selected site") { state.city.clearSelection() }
         Menu("Fourplex (FIT)") {
             Button(state.fitOn ? "Take the fourplex away" : "Fit on the lot I'm pointing at") { state.fit.toggle() }
             Button("Setback back to 4.5 m") { state.fitSetback = 4.5 }
@@ -458,6 +466,7 @@ struct ContentView: View {
                 Text("tracking: \(state.tracking)")
                 Text("city: \(state.cityText)")
                 Text("pointing: \(state.pointText)")
+                if !state.siteText.isEmpty { Text("site: \(state.siteText)") }
                 Text("fit: \(state.fitText)")
             } else if state.mode == .pet {
                 Text("tracking: \(state.tracking)")
@@ -501,7 +510,7 @@ struct ContentView: View {
     private func lookInfo() -> [String: String] {
         ["scale": state.scale?.rawValue ?? "none", "city": state.cityText, "pointing": state.pointText,
          "fit": state.fitText, "setback": String(format: "%.2f", state.fitSetback),
-         "night": "\(state.cityNight)", "pins": "\(state.pinCount)", "pinPrompt": state.pinPrompt,
+         "site": state.siteText, "night": "\(state.cityNight)", "pins": "\(state.pinCount)", "pinPrompt": state.pinPrompt,
          "mode": state.mode.rawValue, "tracking": state.tracking, "site": state.site,
          "caterpillar": "\(state.trailCount) · \(streetText)", "follower": "\(state.follower)",
          "body": state.body, "placement": state.placement.rawValue, "size": "\(state.size)",
@@ -631,6 +640,13 @@ struct ARViewContainer: UIViewRepresentable {
             DispatchQueue.main.async { state.pinPrompt = text; state.pinStep = step; state.pinCount = count }
         }
         state.city.onNight = { night in DispatchQueue.main.async { state.cityNight = night } }
+        state.city.onSelection = { text, count in
+            DispatchQueue.main.async {
+                state.siteText = text
+                state.siteCount = count
+                state.fit.retarget()
+            }
+        }
         state.runMode = { [weak c] m in c?.run(m) }
         state.pauseAll = { [weak c] in c?.pause() }
         state.splat.arView = arView

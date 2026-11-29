@@ -6,6 +6,10 @@ import Foundation
 import RealityKit
 import UIKit
 
+extension Array {
+    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
+}
+
 struct FitPalette: Decodable {
     struct Mat: Decodable {
         let name: String
@@ -37,6 +41,8 @@ final class FitLayer {
     private var placed: Entity?
     private var front: FrontEdge?
     private var lotName = ""
+    private var frontage: Float = 0
+    private var depth: Float = 0
     private var palette: FitPalette?
     private var paletteData: Data?
     private var originals: [ObjectIdentifier: [RealityKit.Material]] = [:]
@@ -59,18 +65,35 @@ final class FitLayer {
     private func status(_ s: String) { onStatus?(s) }
     private func refresh() {
         guard on else { return status(model == nil ? "off" : "off (fourplex loaded)") }
-        status("\(lotName) · setback \(String(format: "%.2f", setback)) m · \(matchText)")
+        // the building's own footprint (width across the street, depth back from the street wall) against the site's
+        var fits = ""
+        if let model {
+            let b = model.visualBounds(relativeTo: model)
+            let anchorZ = Float(palette?.anchor?[safe: 2] ?? 1.7272)
+            let width = b.extents.x, back = b.max.z - anchorZ
+            fits = String(format: " · frontage %.1f m for %.1f m wide%@ · depth %.0f m for %.0f m%@",
+                          frontage, width, frontage + 0.05 < width ? " ✗" : " ✓",
+                          depth, setback + back, depth + 0.05 < setback + back ? " ✗" : " ✓")
+        }
+        status("\(lotName) · setback \(String(format: "%.2f", setback)) m\(fits) · \(matchText)")
     }
 
     /// FIT: put the building on the lot the phone points at; again on the same lot takes it away.
     func toggle() {
         if on { return clear() }
-        guard let t = city?.fitTarget() else { return status("aim at a lot first (after LOCALIZED)") }
-        front = t.front
-        lotName = t.lot.street.isEmpty ? (t.lot.address.isEmpty ? "lot \(t.lot.id)" : t.lot.address) : t.lot.street
+        guard let t = city?.fitTarget() else { return status("SELECT lots, or aim at one, first (after LOCALIZED)") }
+        front = t.front; lotName = t.name; frontage = t.frontage; depth = t.depth
         on = true
         startPolling()
         if model != nil { place(); refresh() } else { loadModel() }
+    }
+
+    /// The site changed (SELECT / DESELECT) while FIT is on: move the building to the new site.
+    func retarget() {
+        guard on else { return }
+        guard let t = city?.fitTarget() else { return clear() }
+        front = t.front; lotName = t.name; frontage = t.frontage; depth = t.depth
+        place()
     }
 
     /// Takes the building off the lot (and stops listening for colours).

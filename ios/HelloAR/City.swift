@@ -551,6 +551,25 @@ enum CityModel {
     }
 
     /// A closed prism over the ring, 0...h, with proper caps for concave lots.
+    /// A selected lot: a white pad on the ground with a bright outline, so an assembled site reads as
+    /// one piece of land under the zoning blocks (David, 2026-11-29: Brock lots are too small for a
+    /// fourplex alone, so sites are assembled from neighbours).
+    static func selected(_ lot: CityLot) -> Entity {
+        let root = Entity()
+        let white = UIColor.white
+        var edge = UnlitMaterial(color: white)
+        edge.blending = .transparent(opacity: .init(floatLiteral: 0.95))
+        for r in lot.rings {
+            if let mesh = prism(r, height: 0.04) {
+                root.addChild(ModelEntity(mesh: mesh, materials: [zoneMaterial(white, opacity: 0.3, emissive: 0.5, cull: .back)]))
+            }
+            for i in r.indices {
+                root.addChild(SiteModel.bar(p3(r[i], 0.1), p3(r[(i + 1) % r.count], 0.1), 0.1, edge))
+            }
+        }
+        return root
+    }
+
     static func prism(_ ring: [SIMD2<Float>], height h: Float) -> MeshResource? {
         let b = Builder()
         addPrism(b, ring, height: h)
@@ -675,6 +694,13 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     private var chunks: [Chunk] = []
     /// Holds a building test-fitted on a lot (FitLayer), in the lots' frame; emptied when the origin changes.
     let fitHolder = Entity()
+
+    /// SELECT / DESELECT: lots assembled into one site for FIT. Kept as copies (not indices), so the
+    /// selection survives lots loading and dropping as you walk; cleared when the origin changes.
+    private var selection: [CityLot] = []
+    private let selectionMarks = Entity()
+    /// One line for the screen: the assembled site, or "" when nothing is selected.
+    var onSelection: ((String, Int) -> Void)?
 
     // NIGHT and PINS: placing the lots by hand when Apple can't see the street (David, 2026-11-28:
     // "the sync wasn't working very good at night"). See the PINS section below for the reasoning.
@@ -940,6 +966,8 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         fitHolder.removeFromParent()
         onReset?()
         pins = []; pendingMap = nil; pinStep = .none
+        selection = []; selectionMarks.children.removeAll(); selectionMarks.removeFromParent()
+        selectionChanged()
         pinMarks.children.removeAll(); pinMarks.removeFromParent(); pendingMark = nil
         pinSay("", .none)
         card([], nil)
@@ -953,6 +981,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         root = r
         r.addChild(fitHolder)
         r.addChild(pinMarks)
+        r.addChild(selectionMarks)
         addChunk(lots)
         lastLoadAt = SIMD2<Float>(0, 0)   // the first load was centred on the origin
         if mode == "geo" {
@@ -1331,10 +1360,96 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         return e
     }
 
-    /// The lot the phone points at now, with its front edge: where FIT puts a building.
-    func fitTarget() -> (lot: CityLot, front: FrontEdge)? {
+    // MARK: SELECT / DESELECT, assembling a site
+    //
+    // Brock's lots (about 5-7 m wide) are too narrow for an 8.1 m fourplex, so the test is whether two
+    // or three neighbours together could take one. A site's front is assembled from its lots' front
+    // edges: the street direction is their length-weighted mean normal, the frontage runs from the
+    // first lot's outer corner to the last one's along the street, and its line sits at the mean of
+    // the edges (fronts on a block are nearly collinear; where one lot is set back, the mean splits it).
+
+    private static func name(_ lot: CityLot) -> String {
+        lot.street.isEmpty ? (lot.address.isEmpty ? "lot \(lot.id)" : lot.address) : lot.street
+    }
+
+    /// SELECT: add the lot the phone points at to the site.
+    func select() {
+        guard let i = pointed, i < lots.count else { return selectionSay("aim at a lot, then SELECT") }
+        let lot = lots[i]
+        guard !selection.contains(where: { $0.id == lot.id }) else { return selectionSay("\(Self.name(lot)) is already in the site") }
+        selection.append(lot)
+        let m = CityModel.selected(lot)
+        m.name = "lot-\(lot.id)"
+        selectionMarks.addChild(m)
+        selectionChanged()
+    }
+
+    /// DESELECT: take the lot the phone points at out of the site (or, pointing at nothing, the last one added).
+    func deselect() {
+        var id: Int?
+        if let i = pointed, i < lots.count, selection.contains(where: { $0.id == lots[i].id }) {
+            id = lots[i].id
+        } else if pointed == nil {
+            id = selection.last?.id
+        }
+        guard let id else {
+            return selectionSay(selection.isEmpty ? "nothing selected" : "that lot isn't in the site: aim at a white one")
+        }
+        selection.removeAll { $0.id == id }
+        selectionMarks.children.first { $0.name == "lot-\(id)" }?.removeFromParent()
+        selectionChanged()
+    }
+
+    func clearSelection() {
+        selection = []
+        selectionMarks.children.removeAll()
+        selectionChanged()
+    }
+
+    private func selectionSay(_ text: String) {
+        let n = selection.count
+        DispatchQueue.main.async { self.onSelection?(text, n) }
+    }
+
+    private func selectionChanged() {
+        guard !selection.isEmpty else { return selectionSay("") }
+        let area = selection.reduce(Float(0)) { sum, lot in sum + (lot.rings.map(Geo.area).max() ?? 0) }
+        var text = String(format: "SITE · %d lot%@ · %.0f m²", selection.count, selection.count == 1 ? "" : "s", area)
+        if let s = assembled() { text += String(format: " · frontage %.1f m · depth %.0f m", s.frontage, s.depth) }
+        selectionSay(text)
+    }
+
+    /// The selected lots as one site: its front edge (toward the street), frontage and depth.
+    private func assembled() -> (front: FrontEdge, frontage: Float, depth: Float)? {
+        let finder = FrontFinder(lots + selection.filter { s in !lots.contains { $0.id == s.id } })
+        let fronts = selection.compactMap { finder.front(of: $0) }
+        guard !fronts.isEmpty else { return nil }
+        var nsum = SIMD2<Float>(0, 0)
+        for f in fronts { nsum += f.out * simd_distance(f.a, f.b) }
+        let n = simd_normalize(nsum)
+        let t = SIMD2<Float>(-n.y, n.x)
+        let ends = fronts.flatMap { [$0.a, $0.b] }
+        let lo = ends.map { simd_dot($0, t) }.min()!, hi = ends.map { simd_dot($0, t) }.max()!
+        let weights = fronts.map { simd_distance($0.a, $0.b) }
+        let line = zip(fronts, weights).reduce(Float(0)) { $0 + simd_dot($1.0.mid, n) * $1.1 } / weights.reduce(0, +)
+        let a = t * lo + n * line, b = t * hi + n * line
+        let back = selection.flatMap { $0.rings.flatMap { $0 } }.map { line - simd_dot($0, n) }.max() ?? 0
+        // keep a's and b's order so `out` stays on the street side (FrontEdge only uses mid and out)
+        return (FrontEdge(a: a, b: b, out: n), hi - lo, back)
+    }
+
+    /// Where FIT puts a building: the assembled site if lots are selected, else the lot the phone points at.
+    func fitTarget() -> (name: String, front: FrontEdge, frontage: Float, depth: Float)? {
+        if !selection.isEmpty, let s = assembled() {
+            let name = selection.count == 1 ? Self.name(selection[0]) : "site of \(selection.count) lots"
+            return (name, s.front, s.frontage, s.depth)
+        }
         guard let i = pointed, i < lots.count, let f = FrontFinder(lots).front(of: lots[i]) else { return nil }
-        return (lots[i], f)
+        let lot = lots[i]
+        let n = f.out
+        let line = simd_dot(f.mid, n)
+        let depth = lot.rings.flatMap { $0 }.map { line - simd_dot($0, n) }.max() ?? 0
+        return (Self.name(lot), f, simd_distance(f.a, f.b), depth)
     }
 
     private var lastCard: [String] = []

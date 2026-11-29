@@ -366,12 +366,12 @@ struct ContentView: View {
 
     private var menu: some View {
         Menu {
-            Button("Change scale…") { changeScale() }
             switch state.scale {
             case .city: cityMenu
             case .pet: petMenu
             default: artMenu
             }
+            Button("Change scale…") { changeScale() }
             Menu("More") {
                 Picker("LIVE frames", selection: $state.liveFPS) {
                     Text("LIVE 0.5 / s").tag(0.5)
@@ -387,16 +387,20 @@ struct ContentView: View {
                 .foregroundStyle(.white)
                 .background(Color.blue.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
         }
+        .menuOrder(.priority)   // first items nearest the button, so the scale's own items need no scroll
     }
 
+    // Kept short so it opens without scrolling: the HUD republishes many times a second, which rebuilds
+    // this menu and snaps a scrolled menu back to where it opened, so David couldn't reach the last
+    // item, "Load fourplex from Files…" (2026-11-29). The menu opens upward from the button with the
+    // first items nearest it (.priority), so the fourplex goes first. BLOCKS and LINES are buttons,
+    // so their toggles are gone from here, as is the one-city picker.
     @ViewBuilder private var cityMenu: some View {
-        Picker("City", selection: .constant("Toronto")) {
-            Text("Toronto").tag("Toronto")
+        Menu("Fourplex (FIT)") {
+            Button("Load fourplex from Files…") { state.pick = .fit; state.picking = true }
+            Button("Fetch fourplex from the studio") { state.fit.prefetch() }
+            Button("Setback back to 4.5 m") { state.fitSetback = 4.5 }
         }
-        Toggle("Zoning blocks", isOn: $state.cityBlocks)
-        Toggle("Lot lines", isOn: $state.cityLines)
-        Button("Resync: re-localize and reload here") { state.city.resync() }
-        Button("Reload lots around me") { state.city.reload() }
         Menu("Night / pins") {
             Button(state.cityNight ? "Back to Apple localization" : "NIGHT: place by GPS + compass") {
                 if state.cityNight { state.city.apple() } else { state.city.night() }
@@ -405,11 +409,8 @@ struct ContentView: View {
             Button("Clear pins") { state.city.clearPins() }
         }
         Button("Clear the selected site") { state.city.clearSelection() }
-        Menu("Fourplex (FIT)") {
-            Button(state.fitOn ? "Take the fourplex away" : "Fit on the lot I'm pointing at") { state.fit.toggle() }
-            Button("Setback back to 4.5 m") { state.fitSetback = 4.5 }
-            Button("Load fourplex from Files…") { state.pick = .fit; state.picking = true }
-        }
+        Button("Resync: re-localize and reload here") { state.city.resync() }
+        Button("Reload lots around me") { state.city.reload() }
     }
 
     @ViewBuilder private var petMenu: some View {
@@ -632,6 +633,8 @@ struct ARViewContainer: UIViewRepresentable {
         state.city.onBadge = { text, level in DispatchQueue.main.async { state.cityBadge = text; state.cityBadgeLevel = level } }
         state.fit.city = state.city
         state.fit.look = state.look
+        state.look.onFound = { state.fit.prefetch() }   // the fourplex comes down whenever the studio is in reach
+        if state.look.state == "studio found" { state.fit.prefetch() } else { state.fit.report() }   // found before this ran
         state.fit.onStatus = { text in
             DispatchQueue.main.async { state.fitText = text; if state.fitOn != state.fit.on { state.fitOn = state.fit.on } }
         }

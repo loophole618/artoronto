@@ -63,8 +63,14 @@ final class FitLayer {
     }
 
     private func status(_ s: String) { onStatus?(s) }
+    /// Puts the current state on the HUD's fit line.
+    func report() { refresh() }
     private func refresh() {
-        guard on else { return status(model == nil ? "off" : "off (fourplex loaded)") }
+        guard on else {
+            if model != nil { return status("off (fourplex loaded)") }
+            return status(FileManager.default.fileExists(atPath: Self.savedModel.path)
+                          ? "off (fourplex on the phone)" : "off · no fourplex yet: home Wi-Fi with the studio on, or ☰ Fourplex")
+        }
         // the building's own footprint (width across the street, depth back from the street wall) against the site's
         var fits = ""
         if let model {
@@ -113,6 +119,14 @@ final class FitLayer {
     }
 
     // MARK: model and palette
+
+    /// The studio just came onto the Wi-Fi (or ☰ asked): bring down the palette, and the model if it is
+    /// missing or the studio has a newer one. No lot or FIT tap needed. Build 52 fetched only inside FIT,
+    /// which needs a localized lot, so a phone that went straight to the street never got the model
+    /// (David, 2026-11-29). Once down it is kept in Documents and works off Wi-Fi.
+    func prefetch() {
+        fetchFromStudio(force: true)
+    }
 
     private func loadModel() {
         guard !loading else { return }

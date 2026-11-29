@@ -22,6 +22,7 @@ INBOX = ROOT / "field-tests" / "inbox"
 INBOX.mkdir(parents=True, exist_ok=True)
 MAX_BYTES = 20 * 1024 * 1024
 FIT = ROOT / "field-tests" / "fit"
+PALETTE_SEEN: set[str] = set()
 FIT_FILES = {"model.usdz": "model/vnd.usdz+zip", "palette.json": "application/json"}
 
 
@@ -65,6 +66,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(data)
+            # the model is logged every time; the palette (polled every 2 s) once per phone
+            who = self.client_address[0]
+            if name == "model.usdz" or who not in PALETTE_SEEN:
+                PALETTE_SEEN.add(who)
+                print(f"FIT sent {name} ({len(data) / 1e6:.1f} MB) to {who}", flush=True)
             return
         self._reply(200, "ok")
 

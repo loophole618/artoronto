@@ -9,6 +9,9 @@ final class LookClient: ObservableObject {
     @Published var state = "looking for the studio on Wi-Fi…"
     private var endpoint: NWEndpoint?
     private var browser: NWBrowser?
+    /// Called (on main) each time the studio appears on the Wi-Fi: FIT uses it to fetch the fourplex
+    /// ahead of time, so the model is already on the phone when David is out on the street.
+    var onFound: (() -> Void)?
 
     init() { browse() }
 
@@ -19,8 +22,10 @@ final class LookClient: ObservableObject {
         let b = NWBrowser(for: .bonjour(type: "_skyelook._tcp", domain: nil), using: .tcp)
         b.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
+            let had = self.endpoint != nil
             self.endpoint = results.first?.endpoint
             self.state = self.endpoint == nil ? "studio not found on this Wi-Fi" : "studio found"
+            if !had && self.endpoint != nil { self.onFound?() }
         }
         b.stateUpdateHandler = { [weak self] s in
             guard case .failed = s else { return }

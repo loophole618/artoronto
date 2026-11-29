@@ -30,6 +30,7 @@ final class AppState: ObservableObject {
     let fit = FitLayer()
     @Published var fitOn = false
     @Published var fitText = "off"
+    @Published var fitChoice: FitChoice?
     @Published var fitSetback: Float = 4.5
     /// SELECT / DESELECT: the assembled site's line ("" = nothing selected) and its lot count.
     @Published var siteText = ""
@@ -293,6 +294,17 @@ struct ContentView: View {
                 }
                 .padding(6)
                 .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+                // Skyewriter's stack: storeys (cycles 1-4), bays, foundation, porch type. FIT picks them for
+                // the site (most floors under the HT, most bays the frontage takes); these change them.
+                if let c = state.fitChoice {
+                    HStack(spacing: 6) {
+                        button("\(c.storeys) ST ↻", .indigo) { state.fit.cycleStoreys() }
+                        button("− BAY", .gray) { state.fit.addBay(-1) }
+                        button("\(c.bays) BAY +", .gray) { state.fit.addBay(1) }
+                        button(c.foundation == "basement" ? "BSMT" : "GRADE", .brown) { state.fit.toggleFoundation() }
+                        button(c.foundation == "basement" ? "PCH \(c.porch)" : "NO PCH", .teal) { state.fit.cyclePorch() }
+                    }
+                }
             }
             HStack(spacing: 8) {
                 button(state.siteCount > 0 ? "＋ SELECT \(state.siteCount)" : "＋ SELECT", state.siteCount > 0 ? .white : .gray,
@@ -511,7 +523,10 @@ struct ContentView: View {
     private func lookInfo() -> [String: String] {
         ["scale": state.scale?.rawValue ?? "none", "city": state.cityText, "pointing": state.pointText,
          "fit": state.fitText, "setback": String(format: "%.2f", state.fitSetback),
-         "site": state.siteText, "night": "\(state.cityNight)", "pins": "\(state.pinCount)", "pinPrompt": state.pinPrompt,
+         "stack": state.fitChoice.map { "\($0.bays) bays x \($0.storeys) st \($0.foundation), porch \($0.porch)" } ?? "fourplex",
+         // named selected because the key site is the ART scale's site file below, and a dictionary
+         // literal with a repeated key stops the app at runtime (builds 52-54 crashed on LOOK in CITY)
+         "selected": state.siteText, "night": "\(state.cityNight)", "pins": "\(state.pinCount)", "pinPrompt": state.pinPrompt,
          "mode": state.mode.rawValue, "tracking": state.tracking, "site": state.site,
          "caterpillar": "\(state.trailCount) · \(streetText)", "follower": "\(state.follower)",
          "body": state.body, "placement": state.placement.rawValue, "size": "\(state.size)",
@@ -633,11 +648,13 @@ struct ARViewContainer: UIViewRepresentable {
         state.city.onBadge = { text, level in DispatchQueue.main.async { state.cityBadge = text; state.cityBadgeLevel = level } }
         state.fit.city = state.city
         state.fit.look = state.look
-        state.look.onFound = { state.fit.prefetch() }   // the fourplex comes down whenever the studio is in reach
-        if state.look.state == "studio found" { state.fit.prefetch() } else { state.fit.report() }   // found before this ran
         state.fit.onStatus = { text in
             DispatchQueue.main.async { state.fitText = text; if state.fitOn != state.fit.on { state.fitOn = state.fit.on } }
         }
+        state.fit.onChoice = { c in DispatchQueue.main.async { state.fitChoice = c } }
+        // the building (fourplex, skins, layouts) comes down whenever the studio is in reach
+        state.look.onFound = { state.fit.prefetch() }
+        if state.look.state == "studio found" { state.fit.prefetch() } else { state.fit.report() }   // found before this ran
         state.city.onReset = { state.fit.clear() }
         state.city.onPin = { text, step, count in
             DispatchQueue.main.async { state.pinPrompt = text; state.pinStep = step; state.pinCount = count }

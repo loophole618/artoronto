@@ -1486,17 +1486,19 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     }
 
     /// Where FIT puts a building: the assembled site if lots are selected, else the lot the phone points at.
-    func fitTarget() -> (name: String, front: FrontEdge, frontage: Float, depth: Float)? {
+    /// What FIT stands the building on: the SELECTed site, else the lot pointed at. `height` is the
+    /// height limit (HT); for a site, the lowest of its lots' (nil where no lot has one).
+    func fitTarget() -> (name: String, front: FrontEdge, frontage: Float, depth: Float, height: Float?)? {
         if !selection.isEmpty, let s = assembled() {
             let name = selection.count == 1 ? Self.name(selection[0]) : "site of \(selection.count) lots"
-            return (name, s.front, s.frontage, s.depth)
+            return (name, s.front, s.frontage, s.depth, selection.compactMap { $0.height }.min())
         }
         guard let i = pointed, i < lots.count, let f = FrontFinder(lots).front(of: lots[i]) else { return nil }
         let lot = lots[i]
         let n = f.out
         let line = simd_dot(f.mid, n)
         let depth = lot.rings.flatMap { $0 }.map { line - simd_dot($0, n) }.max() ?? 0
-        return (Self.name(lot), f, simd_distance(f.a, f.b), depth)
+        return (Self.name(lot), f, simd_distance(f.a, f.b), depth, lot.height)
     }
 
     private var lastCard: [String] = []

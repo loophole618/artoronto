@@ -52,7 +52,7 @@ def colour_key(m):
     return tuple(round(v, 3) for v in (*c, a))
 
 
-def convert(glb, block):
+def convert(glb, block, cut):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=glb)        # glTF Y up -> Blender Z up: Revit's own block frame
     meshes = [o for o in bpy.data.objects if o.type == "MESH"]
@@ -77,7 +77,6 @@ def convert(glb, block):
             v.co = o.matrix_world @ v.co
         for f in bm.faces[f0:]:
             f.material_index = slot[f.material_index] if f.material_index < len(slot) else 0
-    cut = grade_for(block)
     if cut is not None:
         bmesh.ops.bisect_plane(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:], dist=1e-5,
                                plane_co=(0, 0, cut), plane_no=(0, 0, 1), clear_inner=True)
@@ -149,10 +148,17 @@ for row in rows:
     if block in done:
         continue                      # the fallback row repeats porch 09
     done.add(block)
-    r = convert(os.path.join(src, glb), block)
+    r = convert(os.path.join(src, glb), block, grade_for(block))
     r["view"] = row["view"]
     print("SKIN " + json.dumps(r))
     report.append(r)
+    if block == "DT_MOD-B":
+        # Units on a 6" foundation instead of a basement (David, 2026-11-29: "units can start at grade
+        # +6in for snow"): the 1-Bed's B module then stands whole above grade, so it needs an uncut copy.
+        r = convert(os.path.join(src, glb), "DT_MOD-B-uncut", None)
+        r["view"] = row["view"]
+        print("SKIN " + json.dumps(r))
+        report.append(r)
 
 manifest = {
     "note": "Skyewriter Downtown block skins as USDZ, each in its own block frame (Y up, metres). "

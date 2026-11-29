@@ -14,6 +14,11 @@
 //  - Porches: Skyewriter spawns a street and a rear porch per bay pair; the porch TYPE (01-09) is
 //    left to the phone, since every type uses the same placement.
 //  - Townhouse ends: none yet. Bays repeat mirrored, as Skyewriter's seed does.
+//  - Two foundations: "basement" (Skyewriter's default: half-sunk basement, GF at 1.5 m, porches) and
+//    "grade" (David: "units can start at grade +6in for snow": Basement = false, GF 0.5 ft). Skyewriter
+//    spawns porches only with the basement and the 1.5 m GF, so the grade layouts have none. A B module
+//    standing above grade uses the uncut skin (DT_MOD-B-uncut); the basement one is cut at grade.
+//  - Later (David): taller buildings need a separate stair module, two exit stairs on the side.
 using System.Text.Json;
 using Skyhook.Skyewriter;
 
@@ -25,16 +30,19 @@ string SkinFor(BoxData bd, bool empty)
     // Skyewriter's rule (SkywriterDialog.Skin.cs): LinkView_ + the module name's 2nd letter.
     string name = bd.Type?.Name ?? "";
     char c = !empty && name.Length > 1 ? char.ToUpperInvariant(name[1]) : '?';
-    if (c is 'B' or 'G' or 'S') return "DT_MOD-" + c;
+    if (c is 'B' or 'G' or 'S') return "DT_MOD-" + c + (c == 'B' && bd.Z > -0.01 ? "-uncut" : "");
     // Full floors: an empty cell takes its floor's skin (floor 1 is the basement).
-    return bd.Floor <= 1 ? "DT_MOD-B" : bd.Floor == 2 ? "DT_MOD-G" : "DT_MOD-S";
+    return bd.Floor <= 1 ? (bd.Z > -0.01 ? "DT_MOD-B-uncut" : "DT_MOD-B") : bd.Floor == 2 ? "DT_MOD-G" : "DT_MOD-S";
 }
 
 var layouts = new List<object>();
+foreach (string foundation in new[] { "basement", "grade" })
 for (int storeys = 1; storeys <= 4; storeys++)
 for (int bays = 1; bays <= 12; bays++)
 {
-    var r = DowntownLayout.Build(new DowntownRequest { Bays = bays, Storeys = storeys });
+    var r = DowntownLayout.Build(foundation == "basement"
+        ? new DowntownRequest { Bays = bays, Storeys = storeys }
+        : new DowntownRequest { Bays = bays, Storeys = storeys, Basement = false, GroundFloorHeight = "0.5'" });
     var line = ProductLine.Active;
     var blocks = new List<object>();
     int filled = 0;
@@ -60,7 +68,7 @@ for (int bays = 1; bays <= 12; bays++)
     }
     layouts.Add(new
     {
-        bays, storeys, basement = r.Basement,
+        foundation, bays, storeys, basement = r.Basement,
         units = r.Units, filledCells = filled, rejected = r.Rejected,
         widthM = Math.Round(r.FootprintWidthFt * M, 3),
         lengthM = Math.Round(r.FootprintLengthFt * M, 3),

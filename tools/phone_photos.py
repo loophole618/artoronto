@@ -5,6 +5,7 @@
     phone_photos.py --since 2h        everything shot in the last 2 hours
     phone_photos.py --since "2026-11-28 09:30"
     phone_photos.py --list            names and times only, copies nothing
+    phone_photos.py --since 1h --view also a small <name>_view.jpg (1000 px) an agent can open
 
 HEIC photos also get a .jpg beside them so anyone can open them. Read-only on the phone:
 Apple's media file service (AFC) only reaches the camera roll and app imports.
@@ -111,7 +112,7 @@ async def connect(args):
 def mtime(st):
     t = st.get("st_mtime") or st.get("st_birthtime")
     if isinstance(t, dt.datetime):
-        return t.astimezone() if t.tzinfo else t
+        return t.astimezone()   # a naive time (newer pymobiledevice3) is local; --since compares aware times
     if isinstance(t, (int, float)):
         return dt.datetime.fromtimestamp(t / 1e9 if t > 1e12 else t).astimezone()
     return None
@@ -128,6 +129,27 @@ def parse_since(text):
         unit = {"m": "minutes", "h": "hours", "d": "days"}[m.group(2)]
         return dt.datetime.now().astimezone() - dt.timedelta(**{unit: float(m.group(1))})
     return dt.datetime.fromisoformat(text).astimezone()
+
+
+def view_copy(path, size=1000):
+    """A small JPEG beside the original, upright per EXIF, for an agent to look at. Screenshots carry
+    no orientation, so one taken with the phone sideways stays sideways: rotate it when reading."""
+    try:
+        from PIL import Image, ImageOps
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except ImportError:
+            pass
+        out = os.path.splitext(path)[0] + "_view.jpg"
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            im.thumbnail((size, size))
+            im.save(out, "JPEG", quality=85)
+        return out
+    except Exception as e:
+        print(f"  (no view copy for {os.path.basename(path)}: {e})")
+        return None
 
 
 def to_jpg(path):
@@ -151,6 +173,7 @@ async def main():
     ap.add_argument("--since", help="'2h', '30m', '1d' or a date-time; overrides --last")
     ap.add_argument("--list", action="store_true", help="only list, copy nothing")
     ap.add_argument("--no-video", action="store_true", help="skip .MOV / .MP4")
+    ap.add_argument("--view", action="store_true", help="also write <name>_view.jpg, 1000 px, for viewing")
     ap.add_argument("--out", help="folder (default field-tests/<today>)")
     ap.add_argument("--host", help="phone IP, to skip Bonjour")
     ap.add_argument("--udid", help="which phone, if several are paired")
@@ -202,6 +225,8 @@ async def main():
         view = dest
         if name.upper().endswith(".HEIC"):
             view = to_jpg(dest) or dest
+        if args.view and os.path.splitext(name)[1].upper() not in VIDEO:
+            view = view_copy(dest) or view
         print(f"  {t:%H:%M:%S}  {view}" if t else f"  {view}")
     print(f"{len(picked)} file(s) in {out}")
 

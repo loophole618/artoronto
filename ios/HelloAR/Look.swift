@@ -28,6 +28,12 @@ final class LookClient: ObservableObject {
             if !had && self.endpoint != nil { self.onFound?() }
         }
         b.stateUpdateHandler = { [weak self] s in
+            // With Local Network off for the app, iOS leaves the search "waiting" and never fails or finds,
+            // so the status used to sit on "looking for the studio…" for good (David, 2026-11-29).
+            if case .waiting = s {
+                self?.state = "can't search the Wi-Fi: Settings → ARToronto → Local Network on, then reopen"
+                return
+            }
             guard case .failed = s else { return }
             self?.endpoint = nil
             self?.state = "not on the studio's Wi-Fi (LOOK works at home)"

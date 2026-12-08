@@ -1,4 +1,4 @@
-// ARToronto: pick a scale at launch. CITY (lots + zoning), ART (STREET and BODY), PET (Firepearl).
+// ARToronto: pick a scale at launch. CITY (Toronto or Kitchener lots + zoning), ART (STREET and BODY), PET (Firepearl).
 import SwiftUI
 import RealityKit
 import ARKit
@@ -18,7 +18,7 @@ final class AppState: ObservableObject {
     var pauseAll: (() -> Void)?
 
     let city = CityLayer()
-    @Published var cityText = "Toronto"
+    @Published var cityText = "CITY"
     @Published var pointText = "nothing yet"
     @Published var cityLines = true
     @Published var cityBlocks = true
@@ -1179,7 +1179,7 @@ struct ScaleChooser: View {
             VStack(spacing: 16) {
                 Text("ARToronto").font(.system(size: 32, weight: .heavy, design: .rounded))
                 Text("Which scale are we testing?").font(.system(size: 17, weight: .semibold, design: .rounded)).opacity(0.85)
-                option("CITY", "Toronto lots and zoning around you. Point the phone at a property.", .blue) { choose(.city) }
+                option("CITY", "Toronto or Kitchener lots and zoning around you. Point the phone at a property.", .blue) { choose(.city) }
                 option("ART", "Follow, the guy, the green circle, the dragon trail.", .pink) { choose(.art) }
                 option("PET", "Firepearl.", .orange) { choose(.pet) }
                 Text("build \(BuildInfo.label)").font(.system(size: 11, design: .monospaced)).opacity(0.6)

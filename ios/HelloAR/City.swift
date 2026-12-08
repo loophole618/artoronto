@@ -1,4 +1,5 @@
-// CITY scale: Toronto lots and zoning around the phone, from the City's open data. Point the phone to pick a lot.
+// CITY scale: lots and zoning around the phone, from the city's open data (Toronto or Kitchener, picked by where
+// the phone is). Point the phone to pick a lot.
 import Foundation
 import RealityKit
 import ARKit
@@ -23,6 +24,8 @@ struct CityLot {
     var excluded = false
     var formerBylaw = ""   // e.g. "438-86", from "Zoning Former Municipality By-laws"
     var refZone = ""       // what the 569-2013 map shows there for reference, e.g. "R (d1.0) (x810)"
+    /// Extra card lines a city adds (Kitchener: the appendix areas that change the parent-zone numbers).
+    var notes: [String] = []
 
     /// The lines a label shows: address, zoning, height (and the 569-2013 reference for an excluded lot).
     var lines: [String] {
@@ -36,7 +39,7 @@ struct CityLot {
             out.append(formerBylaw.isEmpty ? "no zoning found" : "By-law \(formerBylaw) only")
         }
         out.append(heightText.isEmpty ? "no height overlay" : heightText)
-        return out
+        return out + notes
     }
 
     var label: String { lines.joined(separator: " · ") }
@@ -47,7 +50,19 @@ enum CityError: LocalizedError {
     var errorDescription: String? { switch self { case .bad(let s): return s } }
 }
 
+/// Whose open data CITY reads. Picked from where the phone is: a rough box around Kitchener, else Toronto
+/// (as before: anywhere else asks Toronto and finds no lots).
+enum CityRegion: String {
+    case toronto = "Toronto", kitchener = "Kitchener"
+
+    static func at(_ c: CLLocationCoordinate2D) -> CityRegion {
+        if (43.35...43.52).contains(c.latitude), (-80.60 ... -80.35).contains(c.longitude) { return .kitchener }
+        return .toronto
+    }
+}
+
 /// The City of Toronto's public ArcGIS layers (the same ones Skyewriter's "Toronto Online" provider reads).
+/// `query`, `box`, `cover` and the datum shift are shared with Kitchener (KitchenerData).
 enum CityData {
     static let root = "https://gis.toronto.ca/arcgis/rest/services"
     static let parcels = root + "/cot_geospatial27/MapServer/36"
@@ -59,6 +74,9 @@ enum CityData {
 
     /// The City publishes NAD83(CSRS) coordinates as if they were WGS84; Apple's anchors are WGS84 (ITRF2014).
     /// At epoch 2026.9 the shift is 0.81 m west and 1.07 m north (pyproj at 480 Brock, the same to a few cm city-wide).
+    /// Kitchener's fabric is NAD83 UTM 17N, reprojected the same way, so the same shift is used there. Not checked
+    /// against a survey point in Kitchener; if its NAD83 is the original (not CSRS) it may be out by a further
+    /// fraction of a metre, which PIN takes up.
     static let datumShift = SIMD2<Float>(-0.81, 1.07)
 
     /// Metres per degree of longitude and latitude on the WGS84 ellipsoid.
@@ -70,7 +88,22 @@ enum CityData {
 
     struct Feature {
         let props: [String: Any]
-        let rings: [[[Double]]]   // outer rings of [lon, lat]
+        let rings: [[[Double]]]   // outer rings of [lon, lat]; for a line, its vertices
+        var holes: [[[Double]]] = []
+    }
+
+    /// Local metres around an origin: x east, y north, datum-shifted onto Apple's frame.
+    struct Frame {
+        let o: CLLocationCoordinate2D
+        let k: (lon: Double, lat: Double)
+        init(_ o: CLLocationCoordinate2D) { self.o = o; k = CityData.metresPerDegree(o.latitude) }
+        func local(_ ll: [Double]) -> SIMD2<Float> {
+            SIMD2(Float((ll[0] - o.longitude) * k.lon), Float((ll[1] - o.latitude) * k.lat)) + CityData.datumShift
+        }
+        /// A feature's outer rings, cleaned, in metres.
+        func rings(_ f: Feature) -> [[SIMD2<Float>]] {
+            f.rings.map { Geo.clean($0.filter { $0.count >= 2 }.map(local)) }.filter { $0.count >= 3 }
+        }
     }
 
     static func box(_ c: CLLocationCoordinate2D, _ r: Double) -> String {
@@ -97,7 +130,8 @@ enum CityData {
         return String(format: "%.7f,%.7f,%.7f,%.7f", lo.0, lo.1, hi.0, hi.1)
     }
 
-    static func query(_ layer: String, fields: String, box: String) async throws -> [Feature] {
+    static func query(_ layer: String, fields: String, box: String,
+                      headers: [String: String] = [:], extra: [URLQueryItem] = []) async throws -> [Feature] {
         var u = URLComponents(string: layer + "/query")!
         u.queryItems = [
             URLQueryItem(name: "where", value: "1=1"),
@@ -110,35 +144,47 @@ enum CityData {
             URLQueryItem(name: "returnGeometry", value: "true"),
             URLQueryItem(name: "resultRecordCount", value: "2000"),
             URLQueryItem(name: "f", value: "geojson"),
-        ]
+        ] + extra
         guard let url = u.url else { throw CityError.bad("bad URL") }
         var req = URLRequest(url: url)
         req.timeoutInterval = 25
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let (data, _) = try await URLSession.shared.data(for: req)
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CityError.bad("not JSON") }
         if let err = json["error"] as? [String: Any] { throw CityError.bad(err["message"] as? String ?? "server error") }
         let feats = json["features"] as? [[String: Any]] ?? []
         return feats.map { f in
             let props = f["properties"] as? [String: Any] ?? [:]
-            var rings: [[[Double]]] = []
+            var rings: [[[Double]]] = [], holes: [[[Double]]] = []
             if let g = f["geometry"] as? [String: Any] {
                 switch g["type"] as? String ?? "" {
                 case "Polygon":
-                    if let c = g["coordinates"] as? [[[Double]]], let outer = c.first { rings = [outer] }
+                    if let c = g["coordinates"] as? [[[Double]]], let outer = c.first { rings = [outer]; holes = Array(c.dropFirst()) }
                 case "MultiPolygon":
-                    if let c = g["coordinates"] as? [[[[Double]]]] { rings = c.compactMap { $0.first } }
+                    if let c = g["coordinates"] as? [[[[Double]]]] { rings = c.compactMap { $0.first }; holes = c.flatMap { $0.dropFirst() } }
                 case "Point":
                     if let c = g["coordinates"] as? [Double] { rings = [[c]] }
+                case "LineString":
+                    if let c = g["coordinates"] as? [[Double]] { rings = [c] }
+                case "MultiLineString":
+                    if let c = g["coordinates"] as? [[[Double]]] { rings = c }
                 default: break
                 }
             }
-            return Feature(props: props, rings: rings)
+            return Feature(props: props, rings: rings, holes: holes)
         }
     }
 
-    /// Lots inside the box around `c`, each tagged with its zone, height overlay and address.
+    /// Lots inside the box around `c`, each tagged with its zone, height and address, from whichever city `c` is in.
     static func load(around c: CLLocationCoordinate2D, radius: Double, origin: CLLocationCoordinate2D? = nil) async throws -> [CityLot] {
         let o = origin ?? c
+        switch CityRegion.at(c) {
+        case .kitchener: return try await KitchenerData.load(around: c, radius: radius, origin: o)
+        case .toronto: return try await loadToronto(around: c, radius: radius, origin: o)
+        }
+    }
+
+    private static func loadToronto(around c: CLLocationCoordinate2D, radius: Double, origin o: CLLocationCoordinate2D) async throws -> [CityLot] {
         let pf = try await query(parcels, fields: "OBJECTID,PARCELID,FEATURE_TYPE,DATE_EXPIRY", box: box(c, radius))
         let b = cover(pf, around: c, radius: radius, cap: 400)
         async let z = query(zoning, fields: "ZN_ZONE,ZN_STRING", box: b)
@@ -152,13 +198,9 @@ enum CityData {
         let nf = (try? await n) ?? []
         let ff = (try? await fb) ?? []
 
-        let k = metresPerDegree(o.latitude)
-        func local(_ ll: [Double]) -> SIMD2<Float> {
-            SIMD2(Float((ll[0] - o.longitude) * k.lon), Float((ll[1] - o.latitude) * k.lat)) + datumShift
-        }
-        func rings(_ f: Feature) -> [[SIMD2<Float>]] {
-            f.rings.map { Geo.clean($0.filter { $0.count >= 2 }.map(local)) }.filter { $0.count >= 3 }
-        }
+        let frame = Frame(o)
+        func local(_ ll: [Double]) -> SIMD2<Float> { frame.local(ll) }
+        func rings(_ f: Feature) -> [[SIMD2<Float>]] { frame.rings(f) }
 
         let zones = zf.compactMap { f -> (rings: [[SIMD2<Float>]], area: Float, zone: String, text: String)? in
             let r = rings(f)
@@ -228,6 +270,157 @@ enum CityData {
                 lot.street = first.name
                 lot.addressPoint = first.p
             }
+            lots.append(lot)
+        }
+        return lots
+    }
+}
+
+/// The City of Kitchener's OnPoint ArcGIS layers (the ones Skyewriter's KitchenerProvider reads). The zoning
+/// layer is the parcel fabric: each polygon carries its address, zone label and by-law, so one query does what
+/// Toronto takes five for. A lot with two addresses (314 and 318 Blucher Blvd) comes back as two features with
+/// the same PARCELID and the same polygon, merged here into one lot. The servers sit behind Esri's proxy, which
+/// wants the Experience Builder referer.
+enum KitchenerData {
+    static let zoningServer = "https://utility.arcgis.com/usrsvcs/servers/771332f76961485098ac5b24d6ec9a5b/rest/services/OnPoint_Int_Ext/Zoning/MapServer"
+    static let parcels = zoningServer + "/28"      // Zone by Summary Address
+    static let appendices = zoningServer + "/27"   // Zoning Appendices: C Central and D Established Neighbourhoods
+    static let roads = "https://utility.arcgis.com/usrsvcs/servers/6e4c002c74c34d04933946fa5c989eda/rest/services/OnPoint_Int_Ext/Map_Labels_and_Property/MapServer/12"
+    static let headers = ["Referer": "https://experience.arcgis.com/"]
+
+    /// By-law 2019-051 Table 7-2 (Single Detached Dwellings; a new fourplex counts as a single detached dwelling
+    /// with additional units, 4.12.2): RES-1 to RES-5, 11.0 m and 3 storeys. Read from s.7 as amended to
+    /// By-law 2026-024 (skyhook-zoning, 2026-12-06). Other zones have no height here yet.
+    static let heights: [String: (metres: Float, storeys: Int)] = [
+        "RES-1": (11.0, 3), "RES-2": (11.0, 3), "RES-3": (11.0, 3), "RES-4": (11.0, 3), "RES-5": (11.0, 3),
+    ]
+
+    /// "RES-4" from "RES-4", "EMP-1 (8H)" or "COM-1; RES-4" (a split-zoned lot goes by its first zone).
+    static func baseZone(_ label: String) -> String {
+        let s = label.uppercased().trimmingCharacters(in: .whitespaces)
+        let end = s.firstIndex(where: { $0 == " " || $0 == ";" || $0 == "(" }) ?? s.endIndex
+        return String(s[..<end])
+    }
+
+    /// "314 BLUCHER BLVD" → (314, "BLUCHER BLVD"); no leading number → (0, whole address).
+    static func split(_ address: String) -> (num: Int, street: String) {
+        let a = address.trimmingCharacters(in: .whitespaces)
+        guard let sp = a.firstIndex(of: " "), a.first?.isNumber == true else { return (0, a.uppercased()) }
+        let num = Int(a[..<sp].prefix(while: { $0.isNumber })) ?? 0
+        return (num, a[sp...].trimmingCharacters(in: .whitespaces).uppercased())
+    }
+
+    /// The point on these segments nearest to `p`.
+    static func nearest(_ segs: [(SIMD2<Float>, SIMD2<Float>)], to p: SIMD2<Float>) -> SIMD2<Float>? {
+        var best: (Float, SIMD2<Float>)?
+        for (a, b) in segs {
+            let e = b - a
+            let t = max(0, min(1, simd_dot(p - a, e) / max(simd_dot(e, e), 1e-6)))
+            let q = a + e * t
+            let d = simd_distance(p, q)
+            if d < (best?.0 ?? .infinity) { best = (d, q) }
+        }
+        return best?.1
+    }
+
+    static func load(around c: CLLocationCoordinate2D, radius: Double, origin o: CLLocationCoordinate2D) async throws -> [CityLot] {
+        let pf = try await CityData.query(parcels, fields: "OBJECTID,PARCELID,FULL_ADDRESS,ZONE_LABEL,BASE_BYLAW,STATUS",
+                                          box: CityData.box(c, radius), headers: headers)
+        let b = CityData.cover(pf, around: c, radius: radius, cap: 400)
+        async let rd = CityData.query(roads, fields: "STREET", box: b, headers: headers)
+        async let ap = CityData.query(appendices, fields: "SUBCATEGORY", box: b, headers: headers,
+                                      extra: [URLQueryItem(name: "maxAllowableOffset", value: "0.00001")])
+        let rf = (try? await rd) ?? []
+        let af = (try? await ap) ?? []
+
+        let frame = CityData.Frame(o)
+
+        // Street centrelines by name. Kitchener publishes no address points, so a lot's front is the open edge
+        // nearest its own street's centreline (FrontFinder reads that as the address point).
+        var streets: [String: [(SIMD2<Float>, SIMD2<Float>)]] = [:]
+        for f in rf {
+            let name = (f.props["STREET"] as? String ?? "").uppercased().trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else { continue }
+            for line in f.rings {
+                let pts = line.filter { $0.count >= 2 }.map(frame.local)
+                for i in pts.indices.dropLast() { streets[name, default: []].append((pts[i], pts[i + 1])) }
+            }
+        }
+
+        // Appendix areas, uncleaned (big rings) but with their holes.
+        let areas = af.map { f -> (name: String, outer: [[SIMD2<Float>]], holes: [[SIMD2<Float>]]) in
+            (f.props["SUBCATEGORY"] as? String ?? "",
+             f.rings.map { $0.filter { $0.count >= 2 }.map(frame.local) }.filter { $0.count >= 3 },
+             f.holes.map { $0.filter { $0.count >= 2 }.map(frame.local) }.filter { $0.count >= 3 })
+        }
+        func inArea(_ word: String, _ p: SIMD2<Float>) -> Bool {
+            areas.contains { a in
+                a.name.localizedCaseInsensitiveContains(word)
+                    && a.outer.contains { Geo.contains($0, p) } && !a.holes.contains { Geo.contains($0, p) }
+            }
+        }
+
+        // One lot per PARCELID, in the order the server gave them.
+        var groups: [Int: [CityData.Feature]] = [:]
+        var order: [Int] = []
+        for f in pf {
+            if let st = f.props["STATUS"] as? String, !st.isEmpty, st.uppercased() != "ACTIVE" { continue }
+            guard let id = (f.props["PARCELID"] as? Int) ?? (f.props["OBJECTID"] as? Int).map({ -$0 }) else { continue }
+            if groups[id] == nil { order.append(id) }
+            groups[id, default: []].append(f)
+        }
+
+        var lots: [CityLot] = []
+        for id in order {
+            let parts = groups[id] ?? []
+            guard let r = parts.map(frame.rings).first(where: { !$0.isEmpty }),
+                  let biggest = r.max(by: { Geo.area($0) < Geo.area($1) }) else { continue }
+            var lot = CityLot(id: id, rings: r, point: Geo.inside(biggest))
+
+            // Address: "314/318 BLUCHER BLVD" when every address is on one street, else the first and "+n".
+            let addrs = parts.compactMap { ($0.props["FULL_ADDRESS"] as? String)?.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let named = Array(Set(addrs)).map { ($0, Self.split($0)) }.sorted { ($0.1.num, $0.0) < ($1.1.num, $1.0) }
+            if let first = named.first {
+                let oneStreet = Set(named.map { $0.1.street }).count == 1 && named.allSatisfy { $0.1.num > 0 }
+                if named.count > 1 && named.count <= 3 && oneStreet {
+                    lot.street = named.map { String($0.1.num) }.joined(separator: "/") + " " + first.1.street
+                    lot.address = lot.street
+                } else {
+                    lot.street = first.0
+                    lot.address = first.0 + (named.count > 1 ? " +\(named.count - 1)" : "")
+                }
+                if let segs = streets[first.1.street], let q = nearest(segs, to: lot.point), simd_distance(q, lot.point) < 80 {
+                    lot.addressPoint = q
+                }
+            }
+
+            // Zoning, and which of Kitchener's two by-laws the lot is under.
+            let label = parts.compactMap { $0.props["ZONE_LABEL"] as? String }
+                .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? ""
+            let bylaw = (parts.first?.props["BASE_BYLAW"] as? String ?? "")
+                .replacingOccurrences(of: "By-Law", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces)
+            let in2019 = bylaw.contains("2019-051")
+            if !label.isEmpty {
+                lot.zone = baseZone(label)
+                lot.zoneText = label + (bylaw.isEmpty ? "" : " · By-law \(bylaw)")
+            } else {
+                lot.formerBylaw = bylaw
+            }
+
+            if in2019, let h = heights[lot.zone] {
+                lot.height = h.metres
+                lot.heightText = String(format: "%.1f m · %d storeys (Table 7-2)", h.metres, h.storeys)
+                if inArea("Central Neighbourhood", lot.point) {
+                    lot.notes.append("Central Nbhd (Appx C): 9.0 m if both neighbours under 6.5 m (7.5)")
+                }
+            } else if !lot.zone.isEmpty {
+                lot.heightText = in2019 ? "height not loaded for \(lot.zone)" : "By-law \(bylaw): heights not loaded"
+            }
+            if in2019, lot.zone.hasPrefix("RES"), inArea("Established Neighbourhood", lot.point) {
+                lot.notes.append("Established Nbhd (Appx D): front yard per 7.6")
+            }
+            if label.contains("(") { lot.notes.append("site-specific or holding provision: check s.19 / s.20") }
             lots.append(lot)
         }
         return lots
@@ -405,17 +598,18 @@ enum CityModel {
     }
 
     /// Toronto zoning-map colours, roughly: residential yellow, mixed-use red, employment purple,
-    /// institutional blue, open space green, utility grey.
+    /// institutional blue, open space green, utility grey. Kitchener's zones fall into the same groups.
     static func colour(_ zone: String) -> UIColor {
-        let z = zone.uppercased()
-        if z == "EXCLUDED" { return UIColor(red: 1.0, green: 0.25, blue: 0.85, alpha: 1) }   // outside 569-2013: magenta
-        if z.hasPrefix("CR") || z == "CL" { return UIColor(red: 1.0, green: 0.30, blue: 0.35, alpha: 1) }
-        if z.hasPrefix("R") { return UIColor(red: 1.0, green: 0.80, blue: 0.15, alpha: 1) }
-        if z.hasPrefix("E") { return UIColor(red: 0.70, green: 0.40, blue: 1.0, alpha: 1) }
-        if z.hasPrefix("I") { return UIColor(red: 0.30, green: 0.60, blue: 1.0, alpha: 1) }
-        if z.hasPrefix("O") { return UIColor(red: 0.30, green: 0.85, blue: 0.40, alpha: 1) }
-        if z.hasPrefix("U") { return UIColor(white: 0.7, alpha: 1) }
-        return UIColor(white: 1.0, alpha: 1)
+        switch group(zone) {
+        case "EXCLUDED": return UIColor(red: 1.0, green: 0.25, blue: 0.85, alpha: 1)   // outside 569-2013: magenta
+        case "CR": return UIColor(red: 1.0, green: 0.30, blue: 0.35, alpha: 1)
+        case "R": return UIColor(red: 1.0, green: 0.80, blue: 0.15, alpha: 1)
+        case "E": return UIColor(red: 0.70, green: 0.40, blue: 1.0, alpha: 1)
+        case "I": return UIColor(red: 0.30, green: 0.60, blue: 1.0, alpha: 1)
+        case "O": return UIColor(red: 0.30, green: 0.85, blue: 0.40, alpha: 1)
+        case "U": return UIColor(white: 0.7, alpha: 1)
+        default: return UIColor(white: 1.0, alpha: 1)
+        }
     }
 
     static let shaderLibrary: MTLLibrary? = MTLCreateSystemDefaultDevice()?.makeDefaultLibrary()
@@ -460,10 +654,15 @@ enum CityModel {
     }
 
     /// The colour group a zone falls in (one mesh per group for the zone blocks).
+    /// Kitchener 2019-051: COM, MIX and SGA are commercial / mixed use, NHC and EUF natural heritage and
+    /// floodplain; its older By-law 85-1 writes C-, MU-, D- (downtown), M- (industrial) and P- (open space).
     static func group(_ zone: String) -> String {
         let z = zone.uppercased()
         if z == "EXCLUDED" { return "EXCLUDED" }
         if z.hasPrefix("CR") || z == "CL" { return "CR" }
+        for k in ["COM", "MIX", "SGA", "MU-", "C-", "D-"] where z.hasPrefix(k) { return "CR" }
+        for k in ["NHC", "EUF", "P-"] where z.hasPrefix(k) { return "O" }
+        if z.hasPrefix("M-") { return "E" }
         for k in ["R", "E", "I", "O", "U"] where z.hasPrefix(k) { return k }
         return "-"
     }
@@ -812,6 +1011,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         location.desiredAccuracy = kCLLocationAccuracyBest
         location.requestWhenInUseAuthorization()
         location.startUpdatingLocation()
+        checkSiteAnchors()
         refreshStatus()
         onPoint?("nothing yet")
         guard ARGeoTrackingConfiguration.isSupported else { startCompass("no geo tracking on this phone"); return }
@@ -864,7 +1064,31 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     private func refreshStatus() {
         let light = ambient.map { String(format: " · light %.0f lm", $0) } ?? ""
         let pinned = pins.isEmpty ? "" : " · \(pins.count) pin\(pins.count == 1 ? "" : "s")"
-        status("Toronto · \(placeText)\(pinned) · \(countText)\(light)")
+        let city = (origin ?? bestFix?.coordinate).map { CityRegion.at($0).rawValue } ?? "CITY"
+        let site = siteAnchors.isEmpty ? "" : " · \(siteAnchors)"
+        status("\(city) · \(placeText)\(pinned) · \(countText)\(light)\(site)")
+    }
+
+    /// Whether Apple has location anchors at the Kitchener site, asked once from wherever the phone is, so it
+    /// is known before the drive (David, 2026-12-07: Cabinovo fourplex, 314/318 Blucher Blvd). Apple's list of
+    /// anchor cities is short outside the US; without them CITY there runs on 🌙 NIGHT + 📌 PIN.
+    static let kitchenerSite = CLLocationCoordinate2D(latitude: 43.46440, longitude: -80.48780)
+    private var siteAnchors = ""
+    private func checkSiteAnchors() {
+        guard siteAnchors.isEmpty, ARGeoTrackingConfiguration.isSupported else { return }
+        siteAnchors = "Blucher anchors: asking Apple…"
+        ARGeoTrackingConfiguration.checkAvailability(at: Self.kitchenerSite) { available, error in
+            DispatchQueue.main.async {
+                if let error {
+                    self.siteAnchors = ""   // ask again next start
+                    appLog.info("Blucher anchor check failed: \(error.localizedDescription, privacy: .public)")
+                } else {
+                    self.siteAnchors = available ? "Blucher anchors: YES" : "Blucher anchors: NO (NIGHT + PIN there)"
+                    appLog.info("\(self.siteAnchors, privacy: .public)")
+                }
+                self.refreshStatus()
+            }
+        }
     }
 
     private func startGeo() {

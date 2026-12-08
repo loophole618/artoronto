@@ -1066,8 +1066,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         let light = ambient.map { String(format: " · light %.0f lm", $0) } ?? ""
         let pinned = pins.isEmpty ? "" : " · \(pins.count) pin\(pins.count == 1 ? "" : "s")"
         let city = (origin ?? bestFix?.coordinate).map { CityRegion.at($0).rawValue } ?? "CITY"
-        let site = siteAnchors.isEmpty ? "" : "
-\(siteAnchors)"   // its own line in the HUD
+        let site = siteAnchors.isEmpty ? "" : "\n\(siteAnchors)"   // its own line in the HUD
         status("\(city) · \(placeText)\(pinned) · \(countText)\(light)\(site)")
     }
 

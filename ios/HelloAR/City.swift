@@ -1038,6 +1038,7 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     /// there is no API to ask for a re-match) and the lots reloaded around the phone.
     func resync() {
         guard running, let fix = bestFix else { return }
+        checkSiteAnchors()
         removeAnchor()
         lots = []; origin = nil
         generation += 1
@@ -1065,7 +1066,8 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
         let light = ambient.map { String(format: " · light %.0f lm", $0) } ?? ""
         let pinned = pins.isEmpty ? "" : " · \(pins.count) pin\(pins.count == 1 ? "" : "s")"
         let city = (origin ?? bestFix?.coordinate).map { CityRegion.at($0).rawValue } ?? "CITY"
-        let site = siteAnchors.isEmpty ? "" : " · \(siteAnchors)"
+        let site = siteAnchors.isEmpty ? "" : "
+\(siteAnchors)"   // its own line in the HUD
         status("\(city) · \(placeText)\(pinned) · \(countText)\(light)\(site)")
     }
 
@@ -1074,15 +1076,21 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     /// anchor cities is short outside the US; without them CITY there runs on 🌙 NIGHT + 📌 PIN.
     static let kitchenerSite = CLLocationCoordinate2D(latitude: 43.46440, longitude: -80.48780)
     private var siteAnchors = ""
+    private var siteAnswered = false
     private func checkSiteAnchors() {
-        guard siteAnchors.isEmpty, ARGeoTrackingConfiguration.isSupported else { return }
+        guard !siteAnswered else { return }
+        guard ARGeoTrackingConfiguration.isSupported else {
+            siteAnchors = "Blucher anchors: this phone has no geo tracking"; siteAnswered = true; return
+        }
         siteAnchors = "Blucher anchors: asking Apple…"
         ARGeoTrackingConfiguration.checkAvailability(at: Self.kitchenerSite) { available, error in
             DispatchQueue.main.async {
                 if let error {
-                    self.siteAnchors = ""   // ask again next start
+                    // Shown, not hidden; asked again on the next CITY start or RESYNC.
+                    self.siteAnchors = "Blucher anchors: Apple didn't answer (\(error.localizedDescription))"
                     appLog.info("Blucher anchor check failed: \(error.localizedDescription, privacy: .public)")
                 } else {
+                    self.siteAnswered = true
                     self.siteAnchors = available ? "Blucher anchors: YES" : "Blucher anchors: NO (NIGHT + PIN there)"
                     appLog.info("\(self.siteAnchors, privacy: .public)")
                 }

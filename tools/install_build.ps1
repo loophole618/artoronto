@@ -244,6 +244,7 @@ try {
         Write-Host "  Start pressed"
         $last = ''
         $moved = $false
+        $installing = $false
         $deadline = (Get-Date).AddSeconds($InstallTimeoutSec)
         while ((Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 700
@@ -258,7 +259,9 @@ try {
                 $KeepOpen = $true   # leave the dialog for a human
                 throw "Sideloadly opened a dialog: '$($m[0].Title)' (Sideloadly left open; screenshot $shot)"
             }
-            if ($moved -and $s.Text -match '^Done\.?$') {
+            if ($s.Text -match '^Installing') { $installing = $true }
+            # v0.72 ended on "Done."; v0.80 goes from "Installing..." back to the file's hash at 100% (2026-12-12)
+            if ($moved -and ($s.Text -match '^Done\.?$' -or ($installing -and $s.Text -match '^IPA file hash' -and $s.Pct -eq '100%'))) {
                 Write-Host "INSTALLED build $($r.number)-$sha on $device"
                 return
             }

@@ -143,7 +143,8 @@ final class StuffyLayer {
 
     private func capture(_ ctx: ARView.PostProcessContext, _ renderer: StuffyRenderer, _ view: simd_float4x4,
                          _ projection: simd_float4x4, _ done: @escaping (CGImage?) -> Void) {
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb, width: ctx.targetColorTexture.width,
+        // not the _srgb kind: the photo is put together in ordinary picture values, and edges blended in linear light left a pale outline
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: ctx.targetColorTexture.width,
                                                          height: ctx.targetColorTexture.height, mipmapped: false)
         d.usage = [.renderTarget]
         d.storageMode = .shared

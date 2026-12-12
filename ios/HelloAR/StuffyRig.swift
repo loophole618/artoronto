@@ -21,13 +21,18 @@ struct StuffyMeta: Decodable {
     let bones: [Bone]
     let chains: [Chain]
     let balls: [String: [Ball]]
+    /// How far each sole is below the paw's last joint when it stands.
+    let soles: [String: Float]?
 }
 
 final class StuffyRig {
     typealias V = SIMD3<Float>
     typealias M = simd_float3x3
 
-    static let roomy: Float = 1.09, neckDrop: Float = 0.010, footTilt: Float = 0.6
+    // Sized from two photos of the same person as creeper and as stuffy (2026-12-12): ARKit's torso is a third of the person's
+    // height. The head ends 2 to 3% above theirs, the legs keep their natural length, the floor is `ground` torsos below the toe joint.
+    static let roomy: Float = 0.957, neckDrop: Float = 0.0115, footTilt: Float = 0.3, ground: Float = 0.049
+    static let knee: Float = 0.6, calf: Float = 1.25
     static let hand: Float = 0.55, gravity: Float = 4.9, thighs: Float = 0.5
 
     private struct Part {
@@ -44,6 +49,7 @@ final class StuffyRig {
         let first: Int
         let len: [Float]
         let total: Float
+        let sole: Float
         var x: [V]
         var v: [V]
     }
@@ -62,6 +68,7 @@ final class StuffyRig {
     private var balls: [Ball] = []
     private var parts: [String: Part] = [:]
     private var g: Float = 0
+    private var torso: Float = 0.5
     private var fresh = true
 
     init?(_ meta: StuffyMeta) {
@@ -74,7 +81,7 @@ final class StuffyRig {
             var len: [Float] = []
             for k in 1..<r.count { len.append(simd_distance(r[k], r[k - 1])) }
             chains[c.name] = Chain(name: c.name, parent: c.parent, radius: c.radius, r: r, first: first, len: len,
-                                   total: len.reduce(0, +), x: r, v: Array(repeating: V(0, 0, 0), count: r.count))
+                                   total: len.reduce(0, +), sole: meta.soles?[c.name] ?? 0.0035, x: r, v: Array(repeating: V(0, 0, 0), count: r.count))
         }
         for bone in meta.bones {   // in bone order: a dictionary's own order changes from run to run
             for b in meta.balls[bone.name] ?? [] { balls.append(Ball(part: bone.name, c: b.centre, r: b.radius, w: b.centre)) }
@@ -158,7 +165,8 @@ final class StuffyRig {
         let up = Self.one(neck - hips)
         let across = lArm - rArm
         let facing = Self.one(simd_cross(across, up))
-        let want = Self.roomy * simd_distance(neck, hips) / (head("head").y - head("belly").y)
+        torso = simd_distance(neck, hips)
+        let want = Self.roomy * torso / (head("head").y - head("belly").y)
         g = g > 0 ? g + (want - g) * (1 - exp(-dt * 2.5)) : want
 
         // chest along the person's spine; the hips lean half-way towards their thighs, because the stuffing is thick
@@ -189,12 +197,12 @@ final class StuffyRig {
 
     /// One solid stretch of limb from a to b whose rest is ra to rb; `along` stretches it lengthwise.
     @discardableResult
-    private func limb(_ i: Int, _ ra: V, _ rb: V, _ a: V, _ b: V, _ along: Float, _ facing: V, _ across: V) -> M {
+    private func limb(_ i: Int, _ ra: V, _ rb: V, _ a: V, _ b: V, _ along: Float, _ facing: V, _ across: V, wide: Float = 1) -> M {
         let rd = rb - ra
         let d = b - a
         let rest = Self.basis(rd, Self.hint(rd, V(0, 0, 1), V(1, 0, 0)))
         let live = Self.basis(d, Self.hint(d, facing, across))
-        let m = live * M(diagonal: V(g, g * along, g)) * rest.transpose
+        let m = live * M(diagonal: V(g * wide, g * along, g * wide)) * rest.transpose
         set(i, m, a, ra)
         return m
     }
@@ -227,12 +235,17 @@ final class StuffyRig {
         let fw = Self.one(flat - dn * simd_dot(flat, dn))
         let axis = Self.one(dn * (1 - Self.footTilt * Self.footTilt).squareRoot() + fw * Self.footTilt)
         let rest = simd_distance(c.r[4], c.r[1])
-        let toe = Self.mix(to, an, 0.2) + dn * (0.0015 * g)
-        let root = at("hips", c.r[0])
+        let mid = Self.mix(to, an, 0.05)
+        let toe = mid + dn * (simd_dot(to - mid, dn) + Self.ground * torso - c.sole * g)   // its sole on the floor under theirs
+        // its legs start wider apart than a person's: lean the tops towards their knees
+        let hip = at("hips", c.r[0])
+        var lean = (kn - hip) * Self.knee
+        if simd_length(lean) > 0.022 * g { lean *= 0.022 * g / simd_length(lean) }
+        let root = hip + lean
         let full = (c.len[0] + rest) * g
         let short = min(1, max(0.45, simd_distance(root, toe) / full))   // a leg with no room squashes
         let top = toe - axis * (rest * g * short)
-        limb(c.first, c.r[0], c.r[1], root, top, simd_distance(root, top) / (c.len[0] * g), facing, across)
+        limb(c.first, c.r[0], c.r[1], root, top, simd_distance(root, top) / (c.len[0] * g), facing, across, wide: Self.calf)
         let a = limb(c.first + 1, c.r[1], c.r[4], top, toe, short, facing, across)
         for k in [2, 3] { set(c.first + k, a, a * (c.r[k] - c.r[1]) + top, c.r[k]) }
     }

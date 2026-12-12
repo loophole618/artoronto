@@ -158,6 +158,16 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity)
                     .allowsHitTesting(false)
                 }
+                if state.mode == .body && !state.body.hasPrefix("tracked") {
+                    Text("Looking for a person. Show them head to toe, 2 to 4 m away.")
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        .frame(maxWidth: .infinity)
+                        .allowsHitTesting(false)
+                }
                 if state.panelOpen { hud }
                 HStack(alignment: .top, spacing: 8) {
                     LookBar(look: state.look, app: "artoronto", fps: state.liveFPS, info: lookInfo) { done in
@@ -381,7 +391,12 @@ struct ContentView: View {
                     button(state.wear ? "WEAR ✓" : "WEAR ✗", state.wear ? .pink : .gray) { state.wear.toggle() }
                 }
             }
-            button(stuffyLabel, state.stuffyOn && !state.stuffyName.isEmpty ? .brown : .gray) { toggleStuffy() }
+            // Two separate buttons: worn needs BODY (it finds a person), following is STREET (it follows the phone).
+            // One button for both left her standing beside the person (David, 2026-12-12).
+            HStack(spacing: 8) {
+                button("🧸 WEAR \(stuffyTitle) \(worn ? "✓" : "✗")", worn ? .brown : .gray) { useStuffy(on: !worn, as: .body) }
+                button("🧸 \(stuffyTitle) FOLLOWS \(follows ? "✓" : "✗")", follows ? .brown : .gray) { useStuffy(on: !follows, as: .street) }
+            }
             if state.mode == .street {
                 HStack(spacing: 8) {
                     button(state.heart ? "💚 CIRCLE ✓" : "💚 CIRCLE ✗", state.heart ? .green : .gray) { state.heart.toggle() }
@@ -533,13 +548,17 @@ struct ContentView: View {
         return "press GO and walk"
     }
 
-    private var stuffyLabel: String {
-        state.stuffyName.isEmpty ? "🧸 STUFFY ⇩" : "🧸 \(state.stuffyName.uppercased()) \(state.stuffyOn ? "✓" : "✗")"
-    }
+    private var stuffyTitle: String { state.stuffyName.isEmpty ? "STUFFY" : state.stuffyName.uppercased() }
+    private var stuffyShown: Bool { state.stuffyOn && !state.stuffyName.isEmpty }
+    private var worn: Bool { stuffyShown && state.mode == .body && state.placement == .on }
+    private var follows: Bool { stuffyShown && state.mode == .street && state.follower }
 
-    /// Wear it or take it off. With none on the phone yet, look again, then ask for a file.
-    private func toggleStuffy() {
-        if state.stuffy.loaded { state.stuffyOn.toggle(); return }
+    /// BODY: on the person the phone finds. STREET: the figure that follows the phone.
+    private func useStuffy(on: Bool, as mode: AppState.Mode) {
+        guard on else { state.stuffyOn = false; return }
+        if mode == .body { state.placement = .on; state.size = 1 } else { state.follower = true }
+        state.mode = mode
+        if state.stuffy.loaded { state.stuffyOn = true; return }
         if let url = StuffyLayer.find() { loadStuffy(from: url, wear: true) } else { state.pick = .stuffy; state.picking = true }
     }
 
@@ -753,6 +772,7 @@ struct ARViewContainer: UIViewRepresentable {
         private var handledClears = 0
         private var wasTrailing = false
         private var lastHud: CFTimeInterval = 0
+        private var lastBodyLog: CFTimeInterval = 0
         private var handledFire = 0
         private var floorCache: (y: Float, at: Double) = (0, -1)
         private var bodyLeader: (floor: SIMD3<Float>, head: SIMD3<Float>, at: Double)?
@@ -769,6 +789,7 @@ struct ARViewContainer: UIViewRepresentable {
         func run(_ m: AppState.Mode) {
             guard let arView else { return }
             mode = m
+            appLog.notice("app: mode \(m.rawValue, privacy: .public)")
             if m != .city { state.city.stop() }
             if m != .street { state.placer.stop() }
             figure.reset()
@@ -1084,6 +1105,10 @@ struct ARViewContainer: UIViewRepresentable {
                 ? String(format: "tracked · scale %.2f · %.2f m", body.estimatedScaleFactor, simd_distance(hips, camPos))
                 : "lost, step back into view"
             DispatchQueue.main.async { self.state.body = text }
+            if now - lastBodyLog > 1 {
+                lastBodyLog = now
+                appLog.notice("app: body \(text, privacy: .public) placement \(self.state.placement.rawValue, privacy: .public) hips \(hips.debugDescription, privacy: .public) camera \(camPos.debugDescription, privacy: .public)")
+            }
         }
 
         func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {

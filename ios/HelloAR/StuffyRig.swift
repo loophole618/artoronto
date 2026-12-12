@@ -76,8 +76,8 @@ final class StuffyRig {
             chains[c.name] = Chain(name: c.name, parent: c.parent, radius: c.radius, r: r, first: first, len: len,
                                    total: len.reduce(0, +), x: r, v: Array(repeating: V(0, 0, 0), count: r.count))
         }
-        for (n, list) in meta.balls {
-            for b in list { balls.append(Ball(part: n, c: b.centre, r: b.radius, w: b.centre)) }
+        for bone in meta.bones {   // in bone order: a dictionary's own order changes from run to run
+            for b in meta.balls[bone.name] ?? [] { balls.append(Ball(part: bone.name, c: b.centre, r: b.radius, w: b.centre)) }
         }
         for n in ["hips", "belly", "chest", "head", "tail"] where index[n] == nil { return nil }
         for n in ["armL", "armR", "legL", "legR", "earL", "earR", "yarn"] where chains[n] == nil { return nil }

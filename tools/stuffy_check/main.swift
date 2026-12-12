@@ -43,7 +43,7 @@ for (i, f) in fx.frames.enumerated() {
     shots.append(rig.out)
 }
 print("worst difference, mm:", worst)
-let ok = (worst["body"] ?? 99) < 1 && (worst["hanging"] ?? 99) < 15
+let ok = (worst["body"] ?? 99) < 1 && (worst["hanging"] ?? 99) < 3
 print(ok ? "NUMBERS OK" : "NUMBERS WRONG")
 
 // 2. picture: blobs along the bones, random order, coloured by bone
@@ -65,7 +65,7 @@ for _ in 0..<120_000 {
     let hue = Float(b) * 2.4
     let shade = 0.6 + 0.4 * max(0, d.y)
     func c(_ o: Float) -> UInt8 { UInt8((0.55 + 0.4 * cos(hue + o)) * shade * 255) }
-    var pos = [p.x, p.y, p.z]
+    let pos = [p.x, p.y, p.z]
     pos.withUnsafeBytes { bytes.append(contentsOf: $0) }
     bytes.append(contentsOf: [c(0), c(2.1), c(4.2), 240])
     // a flat disc facing out: covariance = s² (I - 0.97 d dᵀ), mm²

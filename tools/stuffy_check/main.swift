@@ -36,14 +36,17 @@ for (i, f) in fx.frames.enumerated() {
         for o in [SIMD3<Float>(0, 0, 0), SIMD3<Float>(0.02, 0, 0), SIMD3<Float>(0, 0.02, 0), SIMD3<Float>(0, 0, 0.02)] {
             let p = SIMD4<Float>(bone.head[0] + o.x, bone.head[1] + o.y, bone.head[2] + o.z, 1)
             let d = simd_distance(got * p, w * p) * 1000
-            let kind = bone.name.hasPrefix("ear") || bone.name.hasPrefix("yarn") ? "hanging" : "body"
+            let loose = bone.name.hasPrefix("ear") || bone.name.hasPrefix("yarn")
+            let kind = !loose ? "body" : (i < 40 ? "hanging, first 40 frames" : "hanging, later")
             worst[kind] = max(worst[kind] ?? 0, d)
         }
     }
     shots.append(rig.out)
 }
 print("worst difference, mm:", worst)
-let ok = (worst["body"] ?? 99) < 1 && (worst["hanging"] ?? 99) < 3
+// A swinging yarn is chaotic: moving the joints by 0.0001 mm moves its end by 22 mm two seconds later (measured in the browser version).
+// So the hanging parts must match closely at first, and later only stay where they belong.
+let ok = (worst["body"] ?? 99) < 0.1 && (worst["hanging, first 40 frames"] ?? 99) < 0.5 && (worst["hanging, later"] ?? 99) < 60
 print(ok ? "NUMBERS OK" : "NUMBERS WRONG")
 
 // 2. picture: blobs along the bones, random order, coloured by bone

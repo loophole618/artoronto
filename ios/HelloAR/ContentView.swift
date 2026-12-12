@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 final class AppState: ObservableObject {
     enum Scale: String, CaseIterable { case city = "CITY", art = "ART", pet = "PET" }
     enum Mode: String, CaseIterable { case city = "CITY", street = "STREET", body = "BODY", pet = "PET" }
-    enum Pick { case site, avatar, splat, fit }
+    enum Pick { case site, avatar, splat, fit, stuffy }
 
     /// nil = the launch chooser is showing and no AR session runs.
     @Published var scale: Scale?
@@ -98,6 +98,13 @@ final class AppState: ObservableObject {
     @Published var splatVisible = UserDefaults.standard.object(forKey: "splatVisible") as? Bool ?? true {
         didSet { UserDefaults.standard.set(splatVisible, forKey: "splatVisible") }
     }
+    /// A scanned stuffy the figure can wear instead of the avatar and block head (Stuffy.swift).
+    let stuffy = StuffyLayer()
+    @Published var stuffyName = ""
+    @Published var stuffyText = ""
+    @Published var stuffyOn = UserDefaults.standard.bool(forKey: "stuffyOn") {
+        didSet { UserDefaults.standard.set(stuffyOn, forKey: "stuffyOn"); stuffy.on = stuffyOn; if !stuffyOn { stuffy.hide() } }
+    }
     let dragon = Dragon()
     @Published var dragonMode = Dragon.Mode(rawValue: UserDefaults.standard.string(forKey: "dragonMode") ?? "") ?? .auto {
         didSet { UserDefaults.standard.set(dragonMode.rawValue, forKey: "dragonMode") }
@@ -156,7 +163,11 @@ struct ContentView: View {
                     LookBar(look: state.look, app: "artoronto", fps: state.liveFPS, info: lookInfo) { done in
                         if let v = state.arView {
                             v.snapshot(saveToHDR: false) { image in
-                                state.splat.captureOverlay { overlay in done(SplatProbe.compose(image, overlay)) }
+                                state.splat.captureOverlay { overlay in
+                                    state.stuffy.captureOverlay { worn in
+                                        done(SplatProbe.compose(SplatProbe.compose(image, overlay), worn))
+                                    }
+                                }
                             }
                         } else { done(nil) }
                     }
@@ -200,6 +211,7 @@ struct ContentView: View {
             case .avatar: saved = Self.savedAvatar
             case .splat: saved = Self.savedSplat
             case .fit: saved = FitLayer.savedModel
+            case .stuffy: saved = Self.savedStuffy
             }
             try? FileManager.default.removeItem(at: saved)
             let from = (try? FileManager.default.copyItem(at: url, to: saved)) != nil ? saved : url
@@ -210,6 +222,7 @@ struct ContentView: View {
                 UserDefaults.standard.set(url.lastPathComponent, forKey: "splatName")
                 state.splat.load(url: from, label: url.lastPathComponent)
             case .fit: state.fit.modelReplaced()
+            case .stuffy: loadStuffy(from: from, wear: true)
             }
         }
         .alert("Connect Firepearl to Sky", isPresented: $state.skyConnectOpen) {
@@ -236,6 +249,7 @@ struct ContentView: View {
             if fm.fileExists(atPath: Self.savedSplat.path) {
                 state.splat.load(url: Self.savedSplat, label: UserDefaults.standard.string(forKey: "splatName") ?? "last splat")
             }
+            if let url = StuffyLayer.find() { loadStuffy(from: url, wear: state.stuffyOn) }
         }
     }
 
@@ -367,6 +381,7 @@ struct ContentView: View {
                     button(state.wear ? "WEAR ✓" : "WEAR ✗", state.wear ? .pink : .gray) { state.wear.toggle() }
                 }
             }
+            button(stuffyLabel, state.stuffyOn && !state.stuffyName.isEmpty ? .brown : .gray) { toggleStuffy() }
             if state.mode == .street {
                 HStack(spacing: 8) {
                     button(state.heart ? "💚 CIRCLE ✓" : "💚 CIRCLE ✗", state.heart ? .green : .gray) { state.heart.toggle() }
@@ -464,6 +479,7 @@ struct ContentView: View {
                 Toggle("Figure follows me", isOn: $state.follower)
                 Toggle("Wear avatar", isOn: $state.wear)
                 Button("Load avatar…") { state.pick = .avatar; state.picking = true }
+                Button("Load stuffy…") { state.pick = .stuffy; state.picking = true }
             }
             Menu("Site") {
                 Toggle("Show site (box, lot line, peak)", isOn: $state.siteVisible)
@@ -498,6 +514,7 @@ struct ContentView: View {
             }
             if state.scale == .art {
                 Text("avatar: \(state.avatar)")
+                if !state.stuffyText.isEmpty { Text("stuffy: \(state.stuffyText)") }
                 if !state.splatText.isEmpty { Text("splat: \(state.splatText)") }
             }
             Text("ARToronto · build \(BuildInfo.label)")
@@ -516,6 +533,23 @@ struct ContentView: View {
         return "press GO and walk"
     }
 
+    private var stuffyLabel: String {
+        state.stuffyName.isEmpty ? "🧸 STUFFY ⇩" : "🧸 \(state.stuffyName.uppercased()) \(state.stuffyOn ? "✓" : "✗")"
+    }
+
+    /// Wear it or take it off. With none on the phone yet, look again, then ask for a file.
+    private func toggleStuffy() {
+        if state.stuffy.loaded { state.stuffyOn.toggle(); return }
+        if let url = StuffyLayer.find() { loadStuffy(from: url, wear: true) } else { state.pick = .stuffy; state.picking = true }
+    }
+
+    private func loadStuffy(from url: URL, wear: Bool) {
+        state.stuffy.load(url: url) { ok in
+            state.stuffyName = state.stuffy.name
+            if ok { state.stuffyOn = wear }
+        }
+    }
+
     private var sizeText: String {
         state.size == 2 ? "SIZE 2×" : (state.size == 0.5 ? "SIZE ½×" : "SIZE 1×")
     }
@@ -530,7 +564,7 @@ struct ContentView: View {
          "mode": state.mode.rawValue, "tracking": state.tracking, "site": state.site,
          "caterpillar": "\(state.trailCount) · \(streetText)", "follower": "\(state.follower)",
          "body": state.body, "placement": state.placement.rawValue, "size": "\(state.size)",
-         "occlude": "\(state.occlude)", "wear": "\(state.wear)", "avatar": state.avatar,
+         "occlude": "\(state.occlude)", "wear": "\(state.wear)", "avatar": state.avatar, "stuffy": "\(state.stuffyOn) \(state.stuffyText)",
          "walk": state.walkText, "occlusion": state.occlusion, "splat": state.splatText,
          "dragon": "\(state.dragonMode.rawValue) · \(state.dragonText)", "sky": state.sky.status,
          "build": BuildInfo.label]
@@ -552,6 +586,7 @@ struct ContentView: View {
     private static var savedSite: URL { documents.appendingPathComponent("site.json") }
     private static var savedAvatar: URL { documents.appendingPathComponent("avatar.gltf") }
     private static var savedSplat: URL { documents.appendingPathComponent("probe.splat") }
+    private static var savedStuffy: URL { documents.appendingPathComponent("costume.stuffy") }
 
     private func openSkyConnect() {
         skyAddress = state.sky.server
@@ -671,7 +706,14 @@ struct ARViewContainer: UIViewRepresentable {
         state.pauseAll = { [weak c] in c?.pause() }
         state.splat.arView = arView
         state.splat.onStatus = { text in DispatchQueue.main.async { if state.splatText != text { state.splatText = text } } }
-        arView.renderCallbacks.postProcess = { ctx in state.splat.postProcess(ctx) }
+        state.stuffy.arView = arView
+        state.stuffy.on = state.stuffyOn
+        state.stuffy.onStatus = { text in DispatchQueue.main.async { if state.stuffyText != text { state.stuffyText = text } } }
+        state.figure.costume = state.stuffy
+        arView.renderCallbacks.postProcess = { ctx in
+            state.splat.postProcess(ctx)      // copies the camera picture first, then any placed splat
+            state.stuffy.postProcess(ctx)
+        }
         state.placer.arView = arView
         state.placer.onNudged = { [weak arView] in
             arView?.snapshot(saveToHDR: false) { image in
@@ -861,6 +903,7 @@ struct ARViewContainer: UIViewRepresentable {
                 figure.update(walker: pose.joints, headMatrix: pose.head)
             } else if !state.follower {
                 figure.root.isEnabled = false
+                state.stuffy.hide()
             }
         }
 

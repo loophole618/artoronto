@@ -1,0 +1,29 @@
+# Runs the costume rig and its splat renderer on a Mac with a made-up plush: checks the numbers, saves a picture.
+name: Stuffy check
+
+on:
+  push:
+    paths:
+      - "ios/HelloAR/StuffyRig.swift"
+      - "ios/HelloAR/StuffyRenderer.swift"
+      - "tools/stuffy_check/**"
+      - ".github/workflows/stuffy-check.yml"
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the check from the app's own files
+        run: swiftc -O ios/HelloAR/StuffyRig.swift ios/HelloAR/StuffyRenderer.swift tools/stuffy_check/main.swift -o check
+      - name: Numbers and picture
+        run: ./check tools/stuffy_check/fixture.json stuffy-check.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stuffy-check
+          path: stuffy-check.png
+          if-no-files-found: ignore
+          retention-days: 7

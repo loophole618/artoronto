@@ -151,6 +151,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def lan_ip():
+    """The address of the adapter that carries the default route (the home Wi-Fi/Ethernet), or None."""
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))   # nothing is sent; this only picks the outgoing adapter
+            ip = s.getsockname()[0]
+        return ip if ipaddress.ip_address(ip).is_private else None
+    except OSError:
+        return None
+
+
 def main():
     global SCANS
     if "--scans" in sys.argv:
@@ -159,9 +171,13 @@ def main():
     bonjour = None
     dns_sd = shutil.which("dns-sd") or r"C:\Windows\System32\dns-sd.exe"
     if os.path.exists(dns_sd):
-        bonjour = subprocess.Popen([dns_sd, "-R", "ARToronto studio", "_skyelook._tcp", "local", str(PORT)],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print(f"look server on :{PORT}, inbox {INBOX}, scans {SCANS}, bonjour {'on' if bonjour else 'off'}", flush=True)
+        # Announce with the home-network address only (-P). Plain -R announces on every adapter,
+        # Hyper-V's vEthernet too, and a phone that picks that address hangs (2026-12-20 SCAN send).
+        lan = lan_ip()
+        args = (["-P", "ARToronto studio", "_skyelook._tcp", "local", str(PORT), "artoronto-studio.local", lan]
+                if lan else ["-R", "ARToronto studio", "_skyelook._tcp", "local", str(PORT)])
+        bonjour = subprocess.Popen([dns_sd, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(f"look server on :{PORT}, inbox {INBOX}, scans {SCANS}, bonjour {'on ' + (lan_ip() or 'all adapters') if bonjour else 'off'}", flush=True)
     try:
         http.server.ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
     finally:

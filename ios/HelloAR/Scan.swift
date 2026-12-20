@@ -119,9 +119,11 @@ final class ScanWriter {
         saveScanJSON()
     }
 
-    func beginSegment(_ seg: String, first: Int, note: String = "") {
+    func beginSegment(_ seg: String, first: Int, note: String = "", centre: SIMD3<Float>? = nil) {
         queue.async {
-            self.segments.append(["id": seg, "stream": "phone", "first": first, "last": first - 1, "note": note])
+            var s: [String: Any] = ["id": seg, "stream": "phone", "first": first, "last": first - 1, "note": note]
+            if let c = centre { s["centre"] = [c.x, c.y, c.z].map(ScanFiles.round7) }
+            self.segments.append(s)
             self.saveScanJSON()
         }
     }
@@ -211,7 +213,7 @@ final class ScanCapture: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     static let personParts = [
-        Part(id: "map", title: "WHOLE BODY", hint: "Walk all the way round, quickly. Fill the rings."),
+        Part(id: "map", title: "WHOLE BODY", hint: "Step back so head to toe fit on screen. Walk all the way round, quickly."),
         Part(id: "head", title: "HEAD", hint: "Close to the head: all round it, and over the top."),
         Part(id: "torso-arms-up", title: "BODY, ARMS UP", hint: "Arms up! Round the body, front, sides and back."),
         Part(id: "arm-left", title: "THEIR LEFT ARM", hint: "Their left arm out (on your right when you face them). Shoulder to fingers, every side."),
@@ -318,7 +320,7 @@ final class ScanCapture: NSObject, ObservableObject, ARSessionDelegate {
         }
         guard let w = ScanWriter(id: unique, meta: meta, stream: stream) else { status = "couldn't make the scan folder"; return }
         let first = partList[0].id
-        w.beginSegment(first, first: 0)
+        w.beginSegment(first, first: 0, centre: c)
         let t0 = frame.timestamp
         queue.async {
             self.writer = w
@@ -342,29 +344,41 @@ final class ScanCapture: NSObject, ObservableObject, ARSessionDelegate {
         haptic.prepare()
     }
 
-    /// NEXT PART: close this part, start the next one (fresh rings). After the last part: stop.
+    /// Where the phone points now: the next part's centre (the rings are round it).
+    private func aim() -> SIMD3<Float>? {
+        arView?.session.currentFrame.map { Self.centre(of: $0) }
+    }
+
+    /// NEXT PART: close this part, start the next one round whatever the phone points at (fresh rings).
+    /// After the last part: stop.
     func nextPart() {
         guard partIndex + 1 < parts.count else { stop(); return }
         partIndex += 1
         coverage = Coverage()
+        here = nil
         let next = parts[partIndex].id
+        let c = aim()
         queue.async {
+            if let c { self.centre = c }
             self.seg = next
-            self.writer?.beginSegment(next, first: self.nextIndex)
+            self.writer?.beginSegment(next, first: self.nextIndex, centre: c)
         }
     }
 
     /// REDO: this part again. The old attempt stays in the scan, marked; the new one is <part>#<n>.
     func redo() {
         coverage = Coverage()
+        here = nil
         let base = part.id
+        let c = aim()
         queue.async {
+            if let c { self.centre = c }
             let n = (self.attempts[base] ?? 1) + 1
             self.attempts[base] = n
             let newSeg = "\(base)#\(n)"
             self.writer?.noteSegment(self.seg, "redone: use \(newSeg)")
             self.seg = newSeg
-            self.writer?.beginSegment(newSeg, first: self.nextIndex, note: "attempt \(n)")
+            self.writer?.beginSegment(newSeg, first: self.nextIndex, note: "attempt \(n)", centre: c)
         }
     }
 
@@ -755,6 +769,10 @@ struct ScanView: View {
                 }
                 Text(capture.part.title).font(.system(size: 30, weight: .heavy, design: .rounded))
                 Text(capture.part.hint).font(.system(size: 14, design: .rounded)).multilineTextAlignment(.center)
+                if capture.partIndex + 1 < capture.parts.count {
+                    Text("Point at the next part, then press NEXT. REDO: point at this part again.")
+                        .font(.system(size: 12, design: .rounded)).opacity(0.75).multilineTextAlignment(.center)
+                }
             }
             .padding(12)
             .frame(maxWidth: .infinity)
@@ -770,7 +788,7 @@ struct ScanView: View {
             HStack(spacing: 10) {
                 if capture.parts.count > 1 {
                     bigButton("REDO", .orange) { capture.redo() }
-                    bigButton(capture.partIndex + 1 < capture.parts.count ? "NEXT PART" : "FINISH", .green) { capture.nextPart() }
+                    bigButton(capture.partIndex + 1 < capture.parts.count ? "NEXT → \(capture.parts[capture.partIndex + 1].title)" : "FINISH", .green) { capture.nextPart() }
                 }
                 bigButton("STOP", .red) { capture.stop() }
             }
@@ -835,6 +853,7 @@ struct ScanView: View {
     private func bigButton(_ title: String, _ colour: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title).font(.system(size: 20, weight: .heavy, design: .rounded))
+                .lineLimit(1).minimumScaleFactor(0.5)
                 .frame(maxWidth: .infinity).padding(.vertical, 14)
                 .background(colour, in: RoundedRectangle(cornerRadius: 16)).foregroundStyle(.white)
         }

@@ -7,6 +7,7 @@ import ARKit
 import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
+import Vision
 
 // MARK: - files
 
@@ -82,6 +83,8 @@ final class ScanWriter {
         let depth: [UInt16]?
         let confidence: [UInt8]?
         let depthSize: (Int, Int)
+        /// Person scans: run Apple Vision's 3D body pose on the photo, upright as the phone was held.
+        let bodyOrientation: CGImagePropertyOrientation?
     }
 
     let id: String
@@ -94,6 +97,7 @@ final class ScanWriter {
     private let lock = NSLock()
     private var waiting = 0
     private(set) var written = 0
+    private(set) var bodies = 0
 
     /// Frames handed over but not yet on disk (capture skips frames while this is high).
     var pending: Int { lock.lock(); defer { lock.unlock() }; return waiting }
@@ -154,6 +158,15 @@ final class ScanWriter {
                     has.append("confidence")
                 }
             }
+            if let o = f.bodyOrientation, let body = BodyPose.detect(f.rgb, orientation: o),
+               let data = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]) {
+                let dir = self.streamDir.appendingPathComponent("body", isDirectory: true)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                if (try? data.write(to: dir.appendingPathComponent("\(name).json"), options: .atomic)) != nil {
+                    has.append("body")
+                    self.bodies += 1
+                }
+            }
             let rec: [String: Any] = [
                 "i": f.i, "t": ScanFiles.dec(f.t, 6), "seg": f.seg,
                 "pose": f.pose.map(ScanFiles.round7), "K": f.K.map(ScanFiles.round7), "size": f.size,
@@ -185,6 +198,56 @@ final class ScanWriter {
         if let data = try? JSONSerialization.data(withJSONObject: m, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: dir.appendingPathComponent("scan.json"), options: .atomic)
         }
+    }
+}
+
+// MARK: - body pose (Apple Vision, iOS 17+)
+
+/// One photo's 3D body pose, as Apple Vision sees it. Saved raw: each joint's place in the image
+/// (normalised, Vision's convention: origin bottom-left of the image as turned by `orientation`), its
+/// position relative to the root (hips) in metres, Vision's camera-to-root matrix and body height.
+/// The studio puts the joints in the room with the LiDAR depth at their image positions (Vision has no
+/// depth here, so its own scale is a guess), and checks the image mapping against the subject mask.
+enum BodyPose {
+    static func detect(_ image: CGImage, orientation: CGImagePropertyOrientation) -> [String: Any]? {
+        let request = VNDetectHumanBodyPose3DRequest()
+        let handler = VNImageRequestHandler(cgImage: image, orientation: orientation, options: [:])
+        guard (try? handler.perform([request])) != nil, let obs = request.results?.first else { return nil }
+        var root: [String: Any] = [:]
+        var image2d: [String: Any] = [:]
+        for joint in obs.availableJointNames {
+            let name = joint.rawValue.rawValue
+            if let p = try? obs.recognizedPoint(joint) {
+                let t = p.position.columns.3
+                root[name] = [t.x, t.y, t.z].map(ScanFiles.round7)
+            }
+            if let q = try? obs.pointInImage(joint) {
+                image2d[name] = [ScanFiles.dec(Double(q.location.x), 5), ScanFiles.dec(Double(q.location.y), 5)]
+            }
+        }
+        guard !image2d.isEmpty else { return nil }
+        let m = obs.cameraOriginMatrix
+        var cam: [NSDecimalNumber] = []
+        for r in 0..<4 { for c in 0..<4 { cam.append(ScanFiles.round7(m[c][r])) } }
+        return [
+            "source": "vision-3d",
+            "orientation": Int(orientation.rawValue),
+            "joints_image": image2d,
+            "joints_root": root,
+            "camera_origin": cam,
+            "body_height_m": ScanFiles.dec(Double(obs.bodyHeight), 4),
+            "height_measured": obs.heightEstimation == .measured,
+            "confidence": ScanFiles.dec(Double(obs.confidence), 3),
+        ]
+    }
+
+    /// How the photo must be turned to stand the person up, from how the phone was held:
+    /// ARKit's image is always the sensor's landscape; the camera's x axis says which edge is down.
+    static func orientation(_ transform: simd_float4x4) -> CGImagePropertyOrientation {
+        let x = transform.columns.0, y = transform.columns.1
+        if x.y < -0.5 { return .right }   // phone upright (portrait): the image's right edge is down
+        if x.y > 0.5 { return .left }     // phone upside down
+        return y.y < 0 ? .down : .up      // landscape either way round
     }
 }
 
@@ -233,6 +296,7 @@ final class ScanCapture: NSObject, ObservableObject, ARSessionDelegate {
     @Published var parts: [Part] = [ScanCapture.orbitPart]
     @Published var lidar = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
     @Published var lastScan = ""
+    @Published var bodies = 0
     weak var arView: ARView?
 
     /// Kept frames: at most this often (s), and only after the phone has moved or turned enough.
@@ -254,6 +318,7 @@ final class ScanCapture: NSObject, ObservableObject, ARSessionDelegate {
     private var prev: (t: TimeInterval, pos: SIMD3<Float>, fwd: SIMD3<Float>)?
     private var kept: (t: TimeInterval, pos: SIMD3<Float>, fwd: SIMD3<Float>)?
     private var lastNote: TimeInterval = 0
+    private var bodyPose = false
     private var lastHere: TimeInterval = 0
 
     var part: Part { parts[min(partIndex, parts.count - 1)] }
@@ -322,7 +387,9 @@ final class ScanCapture: NSObject, ObservableObject, ARSessionDelegate {
         let first = partList[0].id
         w.beginSegment(first, first: 0, centre: c)
         let t0 = frame.timestamp
+        let person = kind == "person"
         queue.async {
+            self.bodyPose = person
             self.writer = w
             self.centre = c
             self.origin = t0
@@ -460,11 +527,14 @@ final class ScanCapture: NSObject, ObservableObject, ARSessionDelegate {
         w.write(.init(i: i, t: frame.timestamp - origin, seg: seg, pose: pose,
                       K: [K[0][0], K[1][1], K[2][0], K[2][1]], size: [Int(res.width), Int(res.height)],
                       blur: blur, exposure: frame.camera.exposureDuration, rgb: rgb,
-                      depth: depth, confidence: confidence, depthSize: depthSize))
+                      depth: depth, confidence: confidence, depthSize: depthSize,
+                      bodyOrientation: bodyPose ? BodyPose.orientation(T) : nil))
         kept = (frame.timestamp, pos, fwd)
         let cell = centre.map { Self.cell(camera: pos, centre: $0) }
+        let found = w.bodies
         DispatchQueue.main.async {
             self.frames = i + 1
+            self.bodies = found
             if let cell { self.coverage.add(cell) }
             self.haptic.impactOccurred()
             if self.status != "go slowly" { self.status = "go slowly" }
@@ -781,7 +851,7 @@ struct ScanView: View {
             CoverageRings(coverage: capture.coverage, here: capture.here)
                 .frame(width: 170, height: 170)
                 .allowsHitTesting(false)
-            Text("\(capture.frames) photos · \(Int(capture.seconds)) s · \(Int(capture.coverage.filled * 100))% · \(capture.status)")
+            Text("\(capture.frames) photos\(capture.bodies > 0 ? " · body \(capture.bodies)" : "") · \(Int(capture.seconds)) s · \(Int(capture.coverage.filled * 100))% · \(capture.status)")
                 .font(.system(size: 14, weight: .semibold, design: .monospaced))
                 .padding(.horizontal, 10).padding(.vertical, 4)
                 .background(.black.opacity(0.55), in: Capsule())

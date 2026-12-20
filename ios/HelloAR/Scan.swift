@@ -764,7 +764,8 @@ struct ScanView: View {
     let exit: () -> Void
     @StateObject private var capture = ScanCapture()
     @StateObject private var store = ScanStore()
-    @AppStorage("scanSubject") private var subject = ""
+    /// Who or what is scanned: typed fresh for every scan (build 69). Remembered, it carried "Ava" onto a scan of someone else.
+    @State private var subject = ""
     @AppStorage("scanOperator") private var operatorName = ""
     @AppStorage("scanKind") private var kind = "person"
     @AppStorage("scanProtocol") private var proto = "parts"
@@ -878,7 +879,7 @@ struct ScanView: View {
             }
             .disabled(store.sending != nil)
             HStack {
-                Button("New scan") { store.progress = ""; capture.reset(); store.refresh() }
+                Button("New scan") { store.progress = ""; subject = ""; capture.reset(); store.refresh() }
                 Spacer()
                 Button("Back") { exit() }
             }

@@ -1,6 +1,6 @@
 """Studio receiver for the LOOK button.
 
-    py tools/look_server.py            (from the repo folder)
+    py tools/look_server.py [--scans DIR]     (from the repo folder)
 
 - Listens on the home network (port 8765) and announces itself over Bonjour
   as "_skyelook._tcp", so the apps find it without an address.
@@ -11,6 +11,9 @@
 - GET /fit/model.usdz and /fit/palette.json serve the CITY test-fit building and its colours from
   field-tests/fit/ (made by tools/fit_palette.py). The app re-reads the palette every 2 s, so a
   colour edited here shows on the phone while you look.
+- POST /scan/<scan-id>/<path> with the raw bytes of one file of a SCAN (art-studio scanner/FORMAT.md):
+  saved to <scans>/<scan-id>/<path>. The phone sends scan.json last, so its arrival means the scan is
+  whole. <scans> is field-tests/scans/, or --scans DIR (e.g. ../art-studio/scanner/scans).
 - GET /ping answers "ok".
 Only addresses on the local network are accepted. Stdlib only.
 """
@@ -23,6 +26,12 @@ INBOX.mkdir(parents=True, exist_ok=True)
 MAX_BYTES = 20 * 1024 * 1024
 FIT = ROOT / "field-tests" / "fit"
 PALETTE_SEEN: set[str] = set()
+SCANS = ROOT / "field-tests" / "scans"
+SCAN_MAX = 60 * 1024 * 1024
+SCAN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
+SCAN_PATH = re.compile(r"scan\.json|mesh/[A-Za-z0-9_.-]{1,80}|streams/[A-Za-z0-9_-]{1,40}/"
+                       r"(stream\.json|frames\.jsonl|(rgb|depth|confidence|mask|body|truth)/\d{6}\.(jpg|png|json))")
+SCAN_COUNT: dict[str, int] = {}
 FIT_FILES = {"model.usdz": "model/vnd.usdz+zip", "palette.json": "application/json"}
 # Skyewriter's block skins (tools/skins_to_usdz.py) and layouts (tools/layouts): skins/{skins,layouts}.json, skins/DT_<block>.usdz.
 SKIN_NAME = re.compile(r"skins/(skins\.json|layouts\.json|DT_[A-Z]{3}-[A-Z0-9]{1,2}(-uncut)?\.usdz)")
@@ -79,6 +88,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._reply(200, "ok")
 
     def do_POST(self):
+        if self._local() and self.path.startswith("/scan/"):
+            return self._scan_file()
         if not self._local() or self.path != "/look":
             return self._reply(403, "no")
         n = int(self.headers.get("Content-Length", 0))
@@ -120,17 +131,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
             print(f"LOOK from {app}: {msg.get('note', '')!r} -> {stem}", flush=True)
         self._reply(200, "ok")
 
+    def _scan_file(self):
+        scan_id, _, rel = self.path[len("/scan/"):].partition("/")
+        if not SCAN_ID.fullmatch(scan_id) or not SCAN_PATH.fullmatch(rel):
+            return self._reply(400, "not a scan file")
+        n = int(self.headers.get("Content-Length", 0))
+        if n <= 0 or n > SCAN_MAX:
+            return self._reply(413, "too big")
+        data = self.rfile.read(n)
+        path = SCANS / scan_id / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write(path, data)
+        SCAN_COUNT[scan_id] = SCAN_COUNT.get(scan_id, 0) + 1
+        if rel == "scan.json":
+            print(f"SCAN {scan_id}: {SCAN_COUNT.pop(scan_id)} files -> {SCANS / scan_id}", flush=True)
+        self._reply(200, "ok")
+
     def log_message(self, *a):
         pass
 
 
 def main():
+    global SCANS
+    if "--scans" in sys.argv:
+        SCANS = pathlib.Path(sys.argv[sys.argv.index("--scans") + 1]).resolve()
+    SCANS.mkdir(parents=True, exist_ok=True)
     bonjour = None
     dns_sd = shutil.which("dns-sd") or r"C:\Windows\System32\dns-sd.exe"
     if os.path.exists(dns_sd):
         bonjour = subprocess.Popen([dns_sd, "-R", "ARToronto studio", "_skyelook._tcp", "local", str(PORT)],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print(f"look server on :{PORT}, inbox {INBOX}, bonjour {'on' if bonjour else 'off'}", flush=True)
+    print(f"look server on :{PORT}, inbox {INBOX}, scans {SCANS}, bonjour {'on' if bonjour else 'off'}", flush=True)
     try:
         http.server.ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
     finally:

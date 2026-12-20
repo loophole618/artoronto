@@ -1,4 +1,4 @@
-// ARToronto: pick a scale at launch. CITY (lots + zoning), ART (STREET and BODY), PET (Firepearl).
+// ARToronto: pick a scale at launch. CITY (lots + zoning), ART (STREET and BODY), PET (Firepearl), SCAN (Scan.swift).
 import SwiftUI
 import RealityKit
 import ARKit
@@ -6,7 +6,7 @@ import Combine
 import UniformTypeIdentifiers
 
 final class AppState: ObservableObject {
-    enum Scale: String, CaseIterable { case city = "CITY", art = "ART", pet = "PET" }
+    enum Scale: String, CaseIterable { case city = "CITY", art = "ART", pet = "PET", scan = "SCAN" }
     enum Mode: String, CaseIterable { case city = "CITY", street = "STREET", body = "BODY", pet = "PET" }
     enum Pick { case site, avatar, splat, fit }
 
@@ -137,6 +137,9 @@ struct ContentView: View {
 
             if state.scale == nil {
                 ScaleChooser { choose($0) }
+            } else if state.scale == .scan {
+                // SCAN runs its own AR session (Scan.swift); the main one is paused underneath.
+                ScanView(look: state.look) { changeScale() }
             } else {
             // Everything sits at the bottom, controls lowest, so the upper screen is clear for looking
             // (David, 2026-11-29). Top to bottom: lot card, badge, HUD, LOOK bar + panel toggle, controls.
@@ -240,6 +243,11 @@ struct ContentView: View {
     }
 
     private func choose(_ s: AppState.Scale) {
+        if s == .scan {
+            state.pauseAll?()
+            state.scale = .scan
+            return
+        }
         let m: AppState.Mode = s == .city ? .city : (s == .pet ? .pet : .street)
         state.mode = m
         state.scale = s
@@ -795,7 +803,8 @@ struct ARViewContainer: UIViewRepresentable {
 
         func update(deltaTime dt: Double) {
             time += dt
-            guard state.scale != nil else { return }
+            // nil = the chooser; SCAN has its own session, so this one stays paused
+            guard let scale = state.scale, scale != .scan else { return }
             if mode != state.mode { run(state.mode) }
             figure.wear = state.wear
             heart?.isEnabled = mode == .street && state.heart
@@ -1182,6 +1191,7 @@ struct ScaleChooser: View {
                 option("CITY", "Toronto lots and zoning around you. Point the phone at a property.", .blue) { choose(.city) }
                 option("ART", "Follow, the guy, the green circle, the dragon trail.", .pink) { choose(.art) }
                 option("PET", "Firepearl.", .orange) { choose(.pet) }
+                option("SCAN", "Scan a person, a stuffy or a thing: photos + LiDAR for the studio to build.", .green) { choose(.scan) }
                 Text("build \(BuildInfo.label)").font(.system(size: 11, design: .monospaced)).opacity(0.6)
             }
             .foregroundStyle(.white)

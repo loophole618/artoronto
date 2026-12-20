@@ -74,6 +74,32 @@ final class LookClient: ObservableObject {
         })
     }
 
+    /// POST raw bytes to the studio (SCAN sends a scan one file at a time). Completion on main:
+    /// true when the studio answered 200.
+    func post(_ path: String, data: Data, completion: @escaping (Bool) -> Void) {
+        guard let endpoint else { completion(false); return }
+        var request = Data("POST \(path) HTTP/1.1\r\nHost: studio\r\nContent-Type: application/octet-stream\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n".utf8)
+        request.append(data)
+        let conn = NWConnection(to: endpoint, using: .tcp)
+        let lock = NSLock()
+        var finished = false
+        func finish(_ ok: Bool) {
+            lock.lock(); let first = !finished; finished = true; lock.unlock()
+            guard first else { return }
+            conn.cancel()
+            DispatchQueue.main.async { completion(ok) }
+        }
+        conn.stateUpdateHandler = { s in if case .failed = s { finish(false) } }
+        conn.start(queue: .global(qos: .utility))
+        conn.send(content: request, completion: .contentProcessed { error in
+            if error != nil { return finish(false) }
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { reply, _, _, _ in
+                finish(reply.flatMap { String(data: $0, encoding: .utf8) }?.contains(" 200 ") ?? false)
+            }
+        })
+        DispatchQueue.global().asyncAfter(deadline: .now() + 60) { finish(false) }
+    }
+
     /// GET a file the studio serves (e.g. "/fit/palette.json"); nil off the studio's Wi-Fi or on any error.
     func get(_ path: String, completion: @escaping (Data?) -> Void) {
         guard let endpoint else { completion(nil); return }

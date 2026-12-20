@@ -58,7 +58,12 @@ enum ScanFiles {
         return CGImageDestinationFinalize(d)
     }
 
-    static func round7(_ x: Float) -> Double { (Double(x) * 1e7).rounded() / 1e7 }
+    /// A number as an exact decimal, so JSON gets 0.0200558, not 0.020055799999999999.
+    static func dec(_ x: Double, _ places: Int) -> NSDecimalNumber {
+        guard x.isFinite else { return NSDecimalNumber.zero }
+        return NSDecimalNumber(string: String(format: "%.\(places)f", x))
+    }
+    static func round7(_ x: Float) -> NSDecimalNumber { dec(Double(x), 7) }
 }
 
 // MARK: - writer (one scan folder; every step leaves it valid)
@@ -148,9 +153,9 @@ final class ScanWriter {
                 }
             }
             let rec: [String: Any] = [
-                "i": f.i, "t": (f.t * 1e6).rounded() / 1e6, "seg": f.seg,
+                "i": f.i, "t": ScanFiles.dec(f.t, 6), "seg": f.seg,
                 "pose": f.pose.map(ScanFiles.round7), "K": f.K.map(ScanFiles.round7), "size": f.size,
-                "blur": (f.blur * 10).rounded() / 10, "exposure_s": f.exposure, "track": "normal", "has": has,
+                "blur": ScanFiles.dec(f.blur, 1), "exposure_s": ScanFiles.dec(f.exposure, 6), "track": "normal", "has": has,
             ]
             if let data = try? JSONSerialization.data(withJSONObject: rec, options: [.sortedKeys]) {
                 try? self.jsonl?.write(contentsOf: data + Data("\n".utf8))
@@ -301,7 +306,7 @@ final class ScanCapture: NSObject, ObservableObject, ARSessionDelegate {
         let res = frame.camera.imageResolution
         var stream: [String: Any] = [
             "kind": "handheld", "device": ScanFiles.device,
-            "clock": ["source": "arkit", "origin": frame.timestamp, "offset_s": 0.0],
+            "clock": ["source": "arkit", "origin": ScanFiles.dec(frame.timestamp, 6), "offset_s": 0],
             "rgb": ["size": [Int(res.width), Int(res.height)], "format": "jpg"],
             "confidence": frame.sceneDepth?.confidenceMap != nil,
             "mask": NSNull(), "extrinsics": NSNull(),
@@ -610,7 +615,7 @@ final class ScanStore: ObservableObject {
             guard let data = try? Data(contentsOf: dir.appendingPathComponent(files[k])) else { return step(k + 1, retried: false) }
             look.post("/scan/\(id)/\(files[k])", data: data) { ok in
                 if ok {
-                    if k % 10 == 0 || k == files.count - 1 { self.progress = "\(k + 1) / \(files.count)" }
+                    self.progress = "\(k + 1) / \(files.count)"
                     step(k + 1, retried: false)
                 } else if !retried {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { step(k, retried: true) }
@@ -696,6 +701,9 @@ struct ScanView: View {
         .sheet(isPresented: $showScans) { scansList }
     }
 
+    /// The scan's folder and record are named after the subject, so START waits for a name.
+    private var named: Bool { !subject.trimmingCharacters(in: .whitespaces).isEmpty }
+
     private var setup: some View {
         VStack(spacing: 10) {
             Text("SCAN").font(.system(size: 28, weight: .heavy, design: .rounded))
@@ -718,12 +726,14 @@ struct ScanView: View {
                 TextField("scanned by", text: $operatorName).textFieldStyle(.roundedBorder)
             }
             Button {
-                capture.begin(kind: kind, name: subject, operatorName: operatorName, protocolName: proto)
+                capture.begin(kind: kind, name: subject.trimmingCharacters(in: .whitespaces),
+                              operatorName: operatorName.trimmingCharacters(in: .whitespaces), protocolName: proto)
             } label: {
-                Text("START").font(.system(size: 26, weight: .heavy, design: .rounded))
+                Text(named ? "START" : "TYPE WHO OR WHAT FIRST").font(.system(size: named ? 26 : 18, weight: .heavy, design: .rounded))
                     .frame(maxWidth: .infinity).padding(.vertical, 14)
-                    .background(.green, in: RoundedRectangle(cornerRadius: 16)).foregroundStyle(.white)
+                    .background(named ? Color.green : Color.gray, in: RoundedRectangle(cornerRadius: 16)).foregroundStyle(.white)
             }
+            .disabled(!named)
             HStack {
                 Button("Back") { exit() }
                 Spacer()
@@ -775,7 +785,7 @@ struct ScanView: View {
             Text("\(capture.frames) photos").font(.system(size: 16, weight: .semibold, design: .rounded))
             Text(capture.lastScan).font(.system(size: 12, design: .monospaced)).opacity(0.8)
             Text(store.progress.isEmpty ? look.state : store.progress).font(.system(size: 13, design: .rounded))
-            bigButton(store.sending == nil ? "SEND TO STUDIO" : "SENDING…", .blue) {
+            bigButton(store.sending == nil ? "SEND TO STUDIO" : "SENDING \(store.progress)", .blue) {
                 store.send(capture.lastScan, look: look)
             }
             .disabled(store.sending != nil)
@@ -802,7 +812,7 @@ struct ScanView: View {
                         Text("\(item.frames) photos · \(String(format: "%.0f", item.megabytes)) MB · \(item.sent ? "sent ✓" : "not sent")")
                             .font(.footnote).foregroundStyle(.secondary)
                         HStack {
-                            Button(store.sending == item.id ? "Sending…" : "Send to studio") { store.send(item.id, look: look) }
+                            Button(store.sending == item.id ? "Sending \(store.progress)" : "Send to studio") { store.send(item.id, look: look) }
                                 .disabled(store.sending != nil)
                             Spacer()
                             Button("Delete", role: .destructive) { confirmDelete = item.id }

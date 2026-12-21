@@ -15,6 +15,22 @@ final class LookClient: ObservableObject {
 
     init() { browse() }
 
+    /// The studio's address from the last exchange that worked, kept on the phone (never in the code: the repo is public).
+    /// iOS's Bonjour search sometimes comes back empty for a while even with the studio announcing itself on the same
+    /// Wi-Fi (2026-12-20: two scan sends failed "studio not found", the third went through untouched). With this, a send
+    /// goes to the remembered address whenever the search has nothing.
+    private static let lastKey = "studioLastAddress"
+    private var remembered: NWEndpoint? {
+        guard let s = UserDefaults.standard.string(forKey: Self.lastKey), let i = s.lastIndex(of: ":"),
+              let port = NWEndpoint.Port(String(s[s.index(after: i)...])) else { return nil }
+        return .hostPort(host: NWEndpoint.Host(String(s[..<i])), port: port)
+    }
+    private var target: NWEndpoint? { endpoint ?? remembered }
+    private func remember(_ conn: NWConnection) {
+        guard case let .hostPort(host, port)? = conn.currentPath?.remoteEndpoint, case let .ipv4(a) = host else { return }
+        UserDefaults.standard.set("\(a):\(port.rawValue)", forKey: Self.lastKey)
+    }
+
     /// Looks for the studio over Bonjour. Off the home Wi-Fi (on cellular) the search fails; a failed
     /// browser can't restart, so a new one tries again every 10 s and finds the studio once home.
     private func browse() {
@@ -45,7 +61,7 @@ final class LookClient: ObservableObject {
 
     func send(kind: String, app: String, note: String, info: [String: String], image: UIImage?, maxWidth: CGFloat,
               extra: [String: Any] = [:]) {
-        guard let endpoint else { state = "studio not found on this Wi-Fi"; return }
+        guard let endpoint = target else { state = "studio not found on this Wi-Fi"; return }
         var body: [String: Any] = ["kind": kind, "app": app, "note": note, "info": info,
                                    "time": ISO8601DateFormatter().string(from: Date())]
         for (k, v) in extra { body[k] = v }
@@ -65,6 +81,7 @@ final class LookClient: ObservableObject {
             if let error { DispatchQueue.main.async { self?.state = "send failed: \(error)" }; conn.cancel(); return }
             conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { data, _, _, _ in
                 let ok = data.flatMap { String(data: $0, encoding: .utf8) }?.contains(" 200 ") ?? false
+                if ok { self?.remember(conn) }
                 let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
                 if kind != "live" {
                     DispatchQueue.main.async { self?.state = ok ? "\(kind) sent \(time) ✓" : "studio didn't accept it" }
@@ -74,9 +91,37 @@ final class LookClient: ObservableObject {
         })
     }
 
+    /// POST raw bytes to the studio (SCAN sends a scan one file at a time). Completion on main:
+    /// true when the studio answered 200.
+    func post(_ path: String, data: Data, completion: @escaping (Bool) -> Void) {
+        guard let endpoint = target else { completion(false); return }
+        var request = Data("POST \(path) HTTP/1.1\r\nHost: studio\r\nContent-Type: application/octet-stream\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n".utf8)
+        request.append(data)
+        let conn = NWConnection(to: endpoint, using: .tcp)
+        let lock = NSLock()
+        var finished = false
+        func finish(_ ok: Bool) {
+            lock.lock(); let first = !finished; finished = true; lock.unlock()
+            guard first else { return }
+            conn.cancel()
+            DispatchQueue.main.async { completion(ok) }
+        }
+        conn.stateUpdateHandler = { s in if case .failed = s { finish(false) } }
+        conn.start(queue: .global(qos: .utility))
+        conn.send(content: request, completion: .contentProcessed { error in
+            if error != nil { return finish(false) }
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] reply, _, _, _ in
+                let ok = reply.flatMap { String(data: $0, encoding: .utf8) }?.contains(" 200 ") ?? false
+                if ok { self?.remember(conn) }
+                finish(ok)
+            }
+        })
+        DispatchQueue.global().asyncAfter(deadline: .now() + 60) { finish(false) }
+    }
+
     /// GET a file the studio serves (e.g. "/fit/palette.json"); nil off the studio's Wi-Fi or on any error.
     func get(_ path: String, completion: @escaping (Data?) -> Void) {
-        guard let endpoint else { completion(nil); return }
+        guard let endpoint = target else { completion(nil); return }
         let conn = NWConnection(to: endpoint, using: .tcp)
         let lock = NSLock()
         var finished = false

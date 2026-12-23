@@ -14,10 +14,13 @@
 - POST /scan/<scan-id>/<path> with the raw bytes of one file of a SCAN (art-studio scanner/FORMAT.md):
   saved to <scans>/<scan-id>/<path>. The phone sends scan.json last, so its arrival means the scan is
   whole. <scans> is field-tests/scans/, or --scans DIR (e.g. ../art-studio/scanner/scans).
+- /snap...: SNAP, several phones fired at one instant (snap_hub.py). http://localhost:8765/snap has the button.
 - GET /ping answers "ok".
 Only addresses on the local network are accepted. Stdlib only.
 """
 import base64, datetime, http.server, ipaddress, json, os, pathlib, re, shutil, subprocess, sys
+
+import snap_hub
 
 PORT = 8765
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -66,6 +69,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._local():
             return self._reply(403, "local network only")
+        if snap_hub.get(self):
+            return
         if self.path.startswith("/fit/"):
             name = self.path[len("/fit/"):]
             skin = SKIN_NAME.fullmatch(name)
@@ -88,6 +93,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._reply(200, "ok")
 
     def do_POST(self):
+        if self._local() and snap_hub.post(self):
+            return
         if self._local() and self.path.startswith("/scan/"):
             return self._scan_file()
         if not self._local() or self.path != "/look":

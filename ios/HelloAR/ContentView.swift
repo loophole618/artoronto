@@ -1,4 +1,4 @@
-// ARToronto: pick a scale at launch. CITY (lots + zoning), ART (STREET and BODY), PET (Firepearl), SCAN (Scan.swift).
+// ARToronto: pick a scale at launch. CITY (Toronto or Kitchener lots + zoning), ART (STREET and BODY), PET (Firepearl), SCAN (Scan.swift).
 import SwiftUI
 import RealityKit
 import ARKit
@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 final class AppState: ObservableObject {
     enum Scale: String, CaseIterable { case city = "CITY", art = "ART", pet = "PET", scan = "SCAN" }
     enum Mode: String, CaseIterable { case city = "CITY", street = "STREET", body = "BODY", pet = "PET" }
-    enum Pick { case site, avatar, splat, fit }
+    enum Pick { case site, avatar, splat, fit, stuffy }
 
     /// nil = the launch chooser is showing and no AR session runs.
     @Published var scale: Scale?
@@ -18,7 +18,7 @@ final class AppState: ObservableObject {
     var pauseAll: (() -> Void)?
 
     let city = CityLayer()
-    @Published var cityText = "Toronto"
+    @Published var cityText = "CITY"
     @Published var pointText = "nothing yet"
     @Published var cityLines = true
     @Published var cityBlocks = true
@@ -98,6 +98,13 @@ final class AppState: ObservableObject {
     @Published var splatVisible = UserDefaults.standard.object(forKey: "splatVisible") as? Bool ?? true {
         didSet { UserDefaults.standard.set(splatVisible, forKey: "splatVisible") }
     }
+    /// A scanned stuffy the figure can wear instead of the avatar and block head (Stuffy.swift).
+    let stuffy = StuffyLayer()
+    @Published var stuffyName = ""
+    @Published var stuffyText = ""
+    @Published var stuffyOn = UserDefaults.standard.bool(forKey: "stuffyOn") {
+        didSet { UserDefaults.standard.set(stuffyOn, forKey: "stuffyOn"); stuffy.on = stuffyOn; if !stuffyOn { stuffy.hide() } }
+    }
     let dragon = Dragon()
     @Published var dragonMode = Dragon.Mode(rawValue: UserDefaults.standard.string(forKey: "dragonMode") ?? "") ?? .auto {
         didSet { UserDefaults.standard.set(dragonMode.rawValue, forKey: "dragonMode") }
@@ -154,12 +161,26 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity)
                     .allowsHitTesting(false)
                 }
+                if state.mode == .body && !state.body.hasPrefix("tracked") {
+                    Text("Looking for a person. Show them head to toe, 2 to 4 m away.")
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        .frame(maxWidth: .infinity)
+                        .allowsHitTesting(false)
+                }
                 if state.panelOpen { hud }
                 HStack(alignment: .top, spacing: 8) {
                     LookBar(look: state.look, app: "artoronto", fps: state.liveFPS, info: lookInfo) { done in
                         if let v = state.arView {
                             v.snapshot(saveToHDR: false) { image in
-                                state.splat.captureOverlay { overlay in done(SplatProbe.compose(image, overlay)) }
+                                state.splat.captureOverlay { overlay in
+                                    state.stuffy.captureOverlay { worn in
+                                        done(SplatProbe.compose(SplatProbe.compose(image, overlay), worn))
+                                    }
+                                }
                             }
                         } else { done(nil) }
                     }
@@ -203,6 +224,7 @@ struct ContentView: View {
             case .avatar: saved = Self.savedAvatar
             case .splat: saved = Self.savedSplat
             case .fit: saved = FitLayer.savedModel
+            case .stuffy: saved = Self.savedStuffy
             }
             try? FileManager.default.removeItem(at: saved)
             let from = (try? FileManager.default.copyItem(at: url, to: saved)) != nil ? saved : url
@@ -213,6 +235,7 @@ struct ContentView: View {
                 UserDefaults.standard.set(url.lastPathComponent, forKey: "splatName")
                 state.splat.load(url: from, label: url.lastPathComponent)
             case .fit: state.fit.modelReplaced()
+            case .stuffy: loadStuffy(from: from, wear: true)
             }
         }
         .alert("Connect Firepearl to Sky", isPresented: $state.skyConnectOpen) {
@@ -239,6 +262,7 @@ struct ContentView: View {
             if fm.fileExists(atPath: Self.savedSplat.path) {
                 state.splat.load(url: Self.savedSplat, label: UserDefaults.standard.string(forKey: "splatName") ?? "last splat")
             }
+            if let url = StuffyLayer.find() { loadStuffy(from: url, wear: state.stuffyOn) }
         }
     }
 
@@ -375,6 +399,12 @@ struct ContentView: View {
                     button(state.wear ? "WEAR ✓" : "WEAR ✗", state.wear ? .pink : .gray) { state.wear.toggle() }
                 }
             }
+            // Two separate buttons: worn needs BODY (it finds a person), following is STREET (it follows the phone).
+            // One button for both left her standing beside the person (David, 2026-12-12).
+            HStack(spacing: 8) {
+                button("🧸 WEAR \(stuffyTitle) \(worn ? "✓" : "✗")", worn ? .brown : .gray) { useStuffy(on: !worn, as: .body) }
+                button("🧸 \(stuffyTitle) FOLLOWS \(follows ? "✓" : "✗")", follows ? .brown : .gray) { useStuffy(on: !follows, as: .street) }
+            }
             if state.mode == .street {
                 HStack(spacing: 8) {
                     button(state.heart ? "💚 CIRCLE ✓" : "💚 CIRCLE ✗", state.heart ? .green : .gray) { state.heart.toggle() }
@@ -472,6 +502,7 @@ struct ContentView: View {
                 Toggle("Figure follows me", isOn: $state.follower)
                 Toggle("Wear avatar", isOn: $state.wear)
                 Button("Load avatar…") { state.pick = .avatar; state.picking = true }
+                Button("Load stuffy…") { state.pick = .stuffy; state.picking = true }
             }
             Menu("Site") {
                 Toggle("Show site (box, lot line, peak)", isOn: $state.siteVisible)
@@ -506,6 +537,7 @@ struct ContentView: View {
             }
             if state.scale == .art {
                 Text("avatar: \(state.avatar)")
+                if !state.stuffyText.isEmpty { Text("stuffy: \(state.stuffyText)") }
                 if !state.splatText.isEmpty { Text("splat: \(state.splatText)") }
             }
             Text("ARToronto · build \(BuildInfo.label)")
@@ -524,6 +556,27 @@ struct ContentView: View {
         return "press GO and walk"
     }
 
+    private var stuffyTitle: String { state.stuffyName.isEmpty ? "STUFFY" : state.stuffyName.uppercased() }
+    private var stuffyShown: Bool { state.stuffyOn && !state.stuffyName.isEmpty }
+    private var worn: Bool { stuffyShown && state.mode == .body && state.placement == .on }
+    private var follows: Bool { stuffyShown && state.mode == .street && state.follower }
+
+    /// BODY: on the person the phone finds. STREET: the figure that follows the phone.
+    private func useStuffy(on: Bool, as mode: AppState.Mode) {
+        guard on else { state.stuffyOn = false; return }
+        if mode == .body { state.placement = .on; state.size = 1 } else { state.follower = true }
+        state.mode = mode
+        if state.stuffy.loaded { state.stuffyOn = true; return }
+        if let url = StuffyLayer.find() { loadStuffy(from: url, wear: true) } else { state.pick = .stuffy; state.picking = true }
+    }
+
+    private func loadStuffy(from url: URL, wear: Bool) {
+        state.stuffy.load(url: url) { ok in
+            state.stuffyName = state.stuffy.name
+            if ok { state.stuffyOn = wear }
+        }
+    }
+
     private var sizeText: String {
         state.size == 2 ? "SIZE 2×" : (state.size == 0.5 ? "SIZE ½×" : "SIZE 1×")
     }
@@ -538,7 +591,7 @@ struct ContentView: View {
          "mode": state.mode.rawValue, "tracking": state.tracking, "site": state.site,
          "caterpillar": "\(state.trailCount) · \(streetText)", "follower": "\(state.follower)",
          "body": state.body, "placement": state.placement.rawValue, "size": "\(state.size)",
-         "occlude": "\(state.occlude)", "wear": "\(state.wear)", "avatar": state.avatar,
+         "occlude": "\(state.occlude)", "wear": "\(state.wear)", "avatar": state.avatar, "stuffy": "\(state.stuffyOn) \(state.stuffyText)",
          "walk": state.walkText, "occlusion": state.occlusion, "splat": state.splatText,
          "dragon": "\(state.dragonMode.rawValue) · \(state.dragonText)", "sky": state.sky.status,
          "build": BuildInfo.label]
@@ -560,6 +613,7 @@ struct ContentView: View {
     private static var savedSite: URL { documents.appendingPathComponent("site.json") }
     private static var savedAvatar: URL { documents.appendingPathComponent("avatar.gltf") }
     private static var savedSplat: URL { documents.appendingPathComponent("probe.splat") }
+    private static var savedStuffy: URL { documents.appendingPathComponent("costume.stuffy") }
 
     private func openSkyConnect() {
         skyAddress = state.sky.server
@@ -679,7 +733,14 @@ struct ARViewContainer: UIViewRepresentable {
         state.pauseAll = { [weak c] in c?.pause() }
         state.splat.arView = arView
         state.splat.onStatus = { text in DispatchQueue.main.async { if state.splatText != text { state.splatText = text } } }
-        arView.renderCallbacks.postProcess = { ctx in state.splat.postProcess(ctx) }
+        state.stuffy.arView = arView
+        state.stuffy.on = state.stuffyOn
+        state.stuffy.onStatus = { text in DispatchQueue.main.async { if state.stuffyText != text { state.stuffyText = text } } }
+        state.figure.costume = state.stuffy
+        arView.renderCallbacks.postProcess = { ctx in
+            state.splat.postProcess(ctx)      // copies the camera picture first, then any placed splat
+            state.stuffy.postProcess(ctx)
+        }
         state.placer.arView = arView
         state.placer.onNudged = { [weak arView] in
             arView?.snapshot(saveToHDR: false) { image in
@@ -719,6 +780,7 @@ struct ARViewContainer: UIViewRepresentable {
         private var handledClears = 0
         private var wasTrailing = false
         private var lastHud: CFTimeInterval = 0
+        private var lastBodyLog: CFTimeInterval = 0
         private var handledFire = 0
         private var floorCache: (y: Float, at: Double) = (0, -1)
         private var bodyLeader: (floor: SIMD3<Float>, head: SIMD3<Float>, at: Double)?
@@ -735,6 +797,7 @@ struct ARViewContainer: UIViewRepresentable {
         func run(_ m: AppState.Mode) {
             guard let arView else { return }
             mode = m
+            appLog.notice("app: mode \(m.rawValue, privacy: .public)")
             if m != .city { state.city.stop() }
             if m != .street { state.placer.stop() }
             figure.reset()
@@ -870,6 +933,7 @@ struct ARViewContainer: UIViewRepresentable {
                 figure.update(walker: pose.joints, headMatrix: pose.head)
             } else if !state.follower {
                 figure.root.isEnabled = false
+                state.stuffy.hide()
             }
         }
 
@@ -1050,6 +1114,10 @@ struct ARViewContainer: UIViewRepresentable {
                 ? String(format: "tracked · scale %.2f · %.2f m", body.estimatedScaleFactor, simd_distance(hips, camPos))
                 : "lost, step back into view"
             DispatchQueue.main.async { self.state.body = text }
+            if now - lastBodyLog > 1 {
+                lastBodyLog = now
+                appLog.notice("app: body \(text, privacy: .public) placement \(self.state.placement.rawValue, privacy: .public) hips \(hips.debugDescription, privacy: .public) camera \(camPos.debugDescription, privacy: .public)")
+            }
         }
 
         func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
@@ -1188,7 +1256,7 @@ struct ScaleChooser: View {
             VStack(spacing: 16) {
                 Text("ARToronto").font(.system(size: 32, weight: .heavy, design: .rounded))
                 Text("Which scale are we testing?").font(.system(size: 17, weight: .semibold, design: .rounded)).opacity(0.85)
-                option("CITY", "Toronto lots and zoning around you. Point the phone at a property.", .blue) { choose(.city) }
+                option("CITY", "Toronto or Kitchener lots and zoning around you. Point the phone at a property.", .blue) { choose(.city) }
                 option("ART", "Follow, the guy, the green circle, the dragon trail.", .pink) { choose(.art) }
                 option("PET", "Firepearl.", .orange) { choose(.pet) }
                 option("SCAN", "Scan a person, a stuffy or a thing: photos + LiDAR for the studio to build.", .green) { choose(.scan) }

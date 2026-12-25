@@ -26,6 +26,8 @@ final class LookClient: ObservableObject {
         return .hostPort(host: NWEndpoint.Host(String(s[..<i])), port: port)
     }
     private var target: NWEndpoint? { endpoint ?? remembered }
+    /// For SNAP, which keeps its own connection open.
+    var studio: NWEndpoint? { target }
     private func remember(_ conn: NWConnection) {
         guard case let .hostPort(host, port)? = conn.currentPath?.remoteEndpoint, case let .ipv4(a) = host else { return }
         UserDefaults.standard.set("\(a):\(port.rawValue)", forKey: Self.lastKey)

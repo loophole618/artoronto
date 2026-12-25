@@ -85,6 +85,8 @@ final class ScanWriter {
         let depthSize: (Int, Int)
         /// Person scans: run Apple Vision's 3D body pose on the photo, upright as the phone was held.
         let bodyOrientation: CGImagePropertyOrientation?
+        /// More fields for this frame's line in frames.jsonl (SNAP: the floor mark, the shared time).
+        var extra: [String: Any] = [:]
     }
 
     let id: String
@@ -167,11 +169,12 @@ final class ScanWriter {
                     self.bodies += 1
                 }
             }
-            let rec: [String: Any] = [
+            var rec: [String: Any] = [
                 "i": f.i, "t": ScanFiles.dec(f.t, 6), "seg": f.seg,
                 "pose": f.pose.map(ScanFiles.round7), "K": f.K.map(ScanFiles.round7), "size": f.size,
                 "blur": ScanFiles.dec(f.blur, 1), "exposure_s": ScanFiles.dec(f.exposure, 6), "track": "normal", "has": has,
             ]
+            rec.merge(f.extra) { _, new in new }
             if let data = try? JSONSerialization.data(withJSONObject: rec, options: [.sortedKeys]) {
                 try? self.jsonl?.write(contentsOf: data + Data("\n".utf8))
             }
@@ -504,31 +507,38 @@ final class ScanCapture: NSObject, ObservableObject, ARSessionDelegate {
         keep(frame, pos: pos, fwd: fwd, writer: w)
     }
 
-    private func keep(_ frame: ARFrame, pos: SIMD3<Float>, fwd: SIMD3<Float>, writer w: ScanWriter) {
+    /// One camera frame as the writer wants it: photo, depth, pose, lens. nil if the photo can't be made.
+    static func record(_ frame: ARFrame, context: CIContext, i: Int, origin: TimeInterval, seg: String, person: Bool,
+                       extra: [String: Any] = [:]) -> ScanWriter.Frame? {
         let image = CIImage(cvPixelBuffer: frame.capturedImage)
-        guard let rgb = context.createCGImage(image, from: image.extent) else { return }
-        let blur = Self.sharpness(frame.capturedImage)
+        guard let rgb = context.createCGImage(image, from: image.extent) else { return nil }
+        let blur = sharpness(frame.capturedImage)
         var depth: [UInt16]?
         var confidence: [UInt8]?
         var depthSize = (0, 0)
         if let sd = frame.sceneDepth {
-            let d = Self.millimetres(sd.depthMap)
+            let d = millimetres(sd.depthMap)
             depth = d.values
             depthSize = (d.width, d.height)
-            if let cm = sd.confidenceMap { confidence = Self.bytes(cm) }
+            if let cm = sd.confidenceMap { confidence = bytes(cm) }
         }
         let T = frame.camera.transform
         var pose: [Float] = []
         for r in 0..<4 { for c in 0..<4 { pose.append(T[c][r]) } }   // row-major camera-to-world
         let K = frame.camera.intrinsics
         let res = frame.camera.imageResolution
+        return ScanWriter.Frame(i: i, t: frame.timestamp - origin, seg: seg, pose: pose,
+                     K: [K[0][0], K[1][1], K[2][0], K[2][1]], size: [Int(res.width), Int(res.height)],
+                     blur: blur, exposure: frame.camera.exposureDuration, rgb: rgb,
+                     depth: depth, confidence: confidence, depthSize: depthSize,
+                     bodyOrientation: person ? BodyPose.orientation(T) : nil, extra: extra)
+    }
+
+    private func keep(_ frame: ARFrame, pos: SIMD3<Float>, fwd: SIMD3<Float>, writer w: ScanWriter) {
         let i = nextIndex
+        guard let f = Self.record(frame, context: context, i: i, origin: origin, seg: seg, person: bodyPose) else { return }
         nextIndex += 1
-        w.write(.init(i: i, t: frame.timestamp - origin, seg: seg, pose: pose,
-                      K: [K[0][0], K[1][1], K[2][0], K[2][1]], size: [Int(res.width), Int(res.height)],
-                      blur: blur, exposure: frame.camera.exposureDuration, rgb: rgb,
-                      depth: depth, confidence: confidence, depthSize: depthSize,
-                      bodyOrientation: bodyPose ? BodyPose.orientation(T) : nil))
+        w.write(f)
         kept = (frame.timestamp, pos, fwd)
         let cell = centre.map { Self.cell(camera: pos, centre: $0) }
         let found = w.bodies
@@ -771,8 +781,17 @@ struct ScanView: View {
     @AppStorage("scanProtocol") private var proto = "parts"
     @State private var showScans = false
     @State private var confirmDelete: String?
+    @State private var snapping = false
 
     var body: some View {
+        if snapping {
+            SnapView(look: look) { snapping = false }     // its own AR session; this one closes meanwhile
+        } else {
+            scanning
+        }
+    }
+
+    private var scanning: some View {
         ZStack(alignment: .bottom) {
             ScanARView(capture: capture).ignoresSafeArea()
             switch capture.phase {
@@ -821,6 +840,8 @@ struct ScanView: View {
             .disabled(!named)
             HStack {
                 Button("Back") { exit() }
+                Spacer()
+                Button("SNAP with 2 phones") { snapping = true }
                 Spacer()
                 Button("Scans (\(store.items.count))") { store.refresh(); showScans = true }
             }

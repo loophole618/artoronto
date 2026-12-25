@@ -35,6 +35,8 @@ final class BlockFigure {
     private let shadowHead: ModelEntity
 
     var wear = true
+    /// A whole-body costume that replaces blocks, avatar and head while it is on (Stuffy.swift).
+    var costume: StuffyLayer?
     private struct Worn {
         let entity: ModelEntity
         let spec: PartSpec
@@ -201,6 +203,7 @@ final class BlockFigure {
         smoothed.removeAll()
         smoothedHead = nil
         smoothedSide = nil
+        costume?.hide()
         root.isEnabled = false
     }
 
@@ -328,6 +331,16 @@ final class BlockFigure {
                     appLog.notice("app: pose \(w.spec.part, privacy: .public) on=\(w.entity.isEnabled) active=\(w.entity.isActive) g=\(g) along=\(along) at=\(o.debugDescription, privacy: .public) vb=\(vb.min.debugDescription, privacy: .public)..\(vb.max.debugDescription, privacy: .public)")
                 }
             }
+        }
+
+        let costumed = costume.map { $0.on && $0.loaded } ?? false
+        head.isEnabled = !costumed
+        if costumed {
+            torso.isEnabled = false
+            (hands + limbs.map(\.entity) + worn.map(\.entity)).forEach { $0.isEnabled = false }
+            var drawn: [String: SIMD3<Float>] = [:]
+            for name in world.keys { drawn[name] = p(name) }
+            costume?.follow(drawn, head: head.orientation)
         }
 
         let shadowOn = occlude && tracked

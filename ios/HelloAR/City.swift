@@ -278,7 +278,7 @@ enum CityData {
 
 /// The City of Kitchener's OnPoint ArcGIS layers (the ones Skyewriter's KitchenerProvider reads). The zoning
 /// layer is the parcel fabric: each polygon carries its address, zone label and by-law, so one query does what
-/// Toronto takes five for. A lot with two addresses (314 and 318 Blucher Blvd) comes back as two features with
+/// Toronto takes five for. A lot with two addresses (say 10 and 12 Example St) comes back as two features with
 /// the same PARCELID and the same polygon, merged here into one lot. The servers sit behind Esri's proxy, which
 /// wants the Experience Builder referer.
 enum KitchenerData {
@@ -302,7 +302,7 @@ enum KitchenerData {
         return String(s[..<end])
     }
 
-    /// "314 BLUCHER BLVD" → (314, "BLUCHER BLVD"); no leading number → (0, whole address).
+    /// "10 EXAMPLE ST" → (10, "EXAMPLE ST"); no leading number → (0, whole address).
     static func split(_ address: String) -> (num: Int, street: String) {
         let a = address.trimmingCharacters(in: .whitespaces)
         guard let sp = a.firstIndex(of: " "), a.first?.isNumber == true else { return (0, a.uppercased()) }
@@ -377,7 +377,7 @@ enum KitchenerData {
                   let biggest = r.max(by: { Geo.area($0) < Geo.area($1) }) else { continue }
             var lot = CityLot(id: id, rings: r, point: Geo.inside(biggest))
 
-            // Address: "314/318 BLUCHER BLVD" when every address is on one street, else the first and "+n".
+            // Address: "10/12 EXAMPLE ST" when every address is on one street, else the first and "+n".
             let addrs = parts.compactMap { ($0.props["FULL_ADDRESS"] as? String)?.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
             let named = Array(Set(addrs)).map { ($0, Self.split($0)) }.sorted { ($0.1.num, $0.0) < ($1.1.num, $1.0) }
@@ -1073,24 +1073,24 @@ final class CityLayer: NSObject, CLLocationManagerDelegate {
     /// Whether Apple has location anchors at the Kitchener site, asked once from wherever the phone is, so it
     /// is known before the drive (2026-12-07). Apple's list of
     /// anchor cities is short outside the US; without them CITY there runs on 🌙 NIGHT + 📌 PIN.
-    static let kitchenerSite = CLLocationCoordinate2D(latitude: 43.46440, longitude: -80.48780)
+    static let kitchenerSite = CLLocationCoordinate2D(latitude: 43.46, longitude: -80.49)   // the neighbourhood, not a lot: this repo is public
     private var siteAnchors = ""
     private var siteAnswered = false
     private func checkSiteAnchors() {
         guard !siteAnswered else { return }
         guard ARGeoTrackingConfiguration.isSupported else {
-            siteAnchors = "Blucher anchors: this phone has no geo tracking"; siteAnswered = true; return
+            siteAnchors = "Kitchener anchors: this phone has no geo tracking"; siteAnswered = true; return
         }
-        siteAnchors = "Blucher anchors: asking Apple…"
+        siteAnchors = "Kitchener anchors: asking Apple…"
         ARGeoTrackingConfiguration.checkAvailability(at: Self.kitchenerSite) { available, error in
             DispatchQueue.main.async {
                 if let error {
                     // Shown, not hidden; asked again on the next CITY start or RESYNC.
-                    self.siteAnchors = "Blucher anchors: Apple didn't answer (\(error.localizedDescription))"
-                    appLog.info("Blucher anchor check failed: \(error.localizedDescription, privacy: .public)")
+                    self.siteAnchors = "Kitchener anchors: Apple didn't answer (\(error.localizedDescription))"
+                    appLog.info("Kitchener anchor check failed: \(error.localizedDescription, privacy: .public)")
                 } else {
                     self.siteAnswered = true
-                    self.siteAnchors = available ? "Blucher anchors: YES" : "Blucher anchors: NO (NIGHT + PIN there)"
+                    self.siteAnchors = available ? "Kitchener anchors: YES" : "Kitchener anchors: NO (NIGHT + PIN there)"
                     appLog.info("\(self.siteAnchors, privacy: .public)")
                 }
                 self.refreshStatus()

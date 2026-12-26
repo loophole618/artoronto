@@ -175,6 +175,8 @@ def main():
     if "--scans" in sys.argv:
         SCANS = pathlib.Path(sys.argv[sys.argv.index("--scans") + 1]).resolve()
     SCANS.mkdir(parents=True, exist_ok=True)
+    if "--snap-shots" in sys.argv:      # 1: one shot is the whole set (front + back with no turn, or three or four phones round the person)
+        snap_hub.SHOTS = max(1, min(2, int(sys.argv[sys.argv.index("--snap-shots") + 1])))
     bonjour = None
     dns_sd = shutil.which("dns-sd") or r"C:\Windows\System32\dns-sd.exe"
     if os.path.exists(dns_sd):

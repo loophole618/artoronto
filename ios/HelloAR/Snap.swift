@@ -8,6 +8,7 @@ import RealityKit
 import ARKit
 import AVFoundation
 import Network
+import Vision
 
 // MARK: - the line to the studio
 
@@ -29,9 +30,11 @@ final class SnapLink: ObservableObject {
         let marker: Bool
         let az: Double
         let dist: Double
+        let body: String    // "whole", "part", "none"; "" from a build before 74
     }
 
     @Published var connected = false
+    @Published var shots = 2        // how many shots make a set, as the studio has it
     @Published var letter = ""
     @Published var peers: [Peer] = []
     @Published var rttMs: Double?
@@ -167,9 +170,10 @@ final class SnapLink: ObservableObject {
         case "peers":
             let list = (m["phones"] as? [[String: Any]] ?? []).map {
                 Peer(id: $0["letter"] as? String ?? "?", device: $0["device"] as? String ?? "", marker: $0["marker"] as? Bool ?? false,
-                     az: $0["az"] as? Double ?? 0, dist: $0["dist"] as? Double ?? 0)
+                     az: $0["az"] as? Double ?? 0, dist: $0["dist"] as? Double ?? 0, body: $0["body"] as? String ?? "")
             }
-            DispatchQueue.main.async { self.peers = list }
+            let n = m["shots"] as? Int
+            DispatchQueue.main.async { self.peers = list; if let n { self.shots = n } }
         case "go":
             guard let at = m["at"] as? Double, let session = m["session"] as? String else { return }
             guard let b = best else {
@@ -228,6 +232,76 @@ final class SnapBeeps {
     }
 }
 
+// MARK: - the body in the live picture
+
+/// Before the shot: is the person in this phone's picture, head to feet? Apple Vision's 2D joints, a few times a second,
+/// drawn over the camera view as a stick figure. The saved photo is the whole sensor picture, wider than the screen
+/// shows, so "in frame" is judged against the picture and not the screen.
+enum SnapBody {
+    typealias J = VNHumanBodyPoseObservation.JointName
+    static let bones: [(J, J)] = [
+        (.nose, .neck), (.neck, .leftShoulder), (.neck, .rightShoulder), (.leftShoulder, .leftElbow), (.leftElbow, .leftWrist),
+        (.rightShoulder, .rightElbow), (.rightElbow, .rightWrist), (.neck, .root), (.root, .leftHip), (.root, .rightHip),
+        (.leftHip, .leftKnee), (.leftKnee, .leftAnkle), (.rightHip, .rightKnee), (.rightKnee, .rightAnkle),
+    ]
+
+    struct Found {
+        var joints: [J: CGPoint] = [:]      // on the screen's upright picture: 0..1 across, 0..1 down
+        var seen = "none"                   // "whole", "part", "none"
+        var note = ""
+    }
+
+    static func find(_ pixels: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> Found {
+        let request = VNDetectHumanBodyPoseRequest()
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: orientation, options: [:])
+        guard (try? handler.perform([request])) != nil else { return Found() }
+        // the tallest body in the picture is the one on the mark
+        var best: [J: CGPoint] = [:]
+        var tall: CGFloat = 0
+        for obs in request.results ?? [] {
+            guard let all = try? obs.recognizedPoints(.all) else { continue }
+            let p = all.filter { $0.value.confidence > 0.3 }.mapValues { $0.location }
+            let ys = p.values.map(\.y)
+            let h = (ys.max() ?? 0) - (ys.min() ?? 0)
+            if p.count >= 4 && h > tall { tall = h; best = p }
+        }
+        guard !best.isEmpty else { return Found() }
+        var f = Found()
+        f.joints = best.mapValues { onScreen($0, orientation) }
+        // Vision's y runs up the upright person. The crown is above the nose, the soles below the ankles.
+        let head = best[.nose] ?? best[.leftEye] ?? best[.rightEye] ?? best[.leftEar] ?? best[.rightEar]
+        var wrong: [String] = []
+        if let head {
+            let top = head.y + (best[.neck].map { max(0.03, (head.y - $0.y) * 1.2) } ?? 0.06)
+            if top > 0.98 { wrong.append("the head is cut off") }
+        } else { wrong.append("the head isn't seen") }
+        var feet = 0
+        var low = false
+        for (ankle, knee) in [(J.leftAnkle, J.leftKnee), (J.rightAnkle, J.rightKnee)] {
+            guard let a = best[ankle] else { continue }
+            feet += 1
+            if a.y - (best[knee].map { max(0.02, ($0.y - a.y) * 0.25) } ?? 0.04) < 0.02 { low = true }
+        }
+        if feet < 2 { wrong.append("the feet aren't seen") } else if low { wrong.append("the feet are cut off") }
+        if best.values.contains(where: { $0.x < 0.02 || $0.x > 0.98 }) { wrong.append("they are off to one side") }
+        f.seen = wrong.isEmpty ? "whole" : "part"
+        f.note = wrong.joined(separator: ", ")
+        return f
+    }
+
+    /// A point Vision gave (0..1, y up, in the picture turned by `o`) -> the same point on the screen's picture.
+    /// The app is portrait only, so the screen always shows the sensor's picture turned `.right`, however the phone is held.
+    private static func onScreen(_ p: CGPoint, _ o: CGImagePropertyOrientation) -> CGPoint {
+        // (u, v): on the sensor's own picture, across and down
+        switch o {
+        case .right: return CGPoint(x: p.x, y: 1 - p.y)         // u = 1 - p.y, v = 1 - p.x
+        case .left: return CGPoint(x: 1 - p.x, y: p.y)          // u = p.y, v = p.x
+        case .down: return CGPoint(x: 1 - p.y, y: 1 - p.x)      // u = 1 - p.x, v = p.y
+        default: return CGPoint(x: p.y, y: p.x)                 // u = p.x, v = 1 - p.y
+        }                                                       // screen: across = 1 - v, down = u
+    }
+}
+
 // MARK: - capture
 
 final class SnapCapture: NSObject, ObservableObject, ARSessionDelegate {
@@ -241,6 +315,8 @@ final class SnapCapture: NSObject, ObservableObject, ARSessionDelegate {
     @Published var shots = 2
     @Published var status = "point at the floor mark until it is found"
     @Published var finished: String?        // the scan id, once every shot is saved
+    @Published var body = SnapBody.Found()  // the person in the live picture
+    @Published var aspect: CGFloat = 0.75   // the upright picture, width / height
 
     static let markMetres: CGFloat = 0.18
     let lidar = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
@@ -261,6 +337,9 @@ final class SnapCapture: NSObject, ObservableObject, ARSessionDelegate {
     private var origin = 0.0
     private var nextIndex = 0
     private var lastNote = 0.0
+    private var lastBody = 0.0
+    private var bodyBusy = false
+    private let bodyQueue = DispatchQueue(label: "snap.body", qos: .utility)
 
     func start(on view: ARView) {
         arView = view
@@ -357,6 +436,19 @@ final class SnapCapture: NSObject, ObservableObject, ARSessionDelegate {
                 before = frame          // only near the instant: ARKit stalls if frames are held on to
             }
         }
+        // the stick figure: about six times a second, on its own queue, and not in the last second before a shot
+        if !bodyBusy && frame.timestamp - lastBody > 0.15 && (armed.map { $0.go.local - frame.timestamp > 1 } ?? true) {
+            lastBody = frame.timestamp
+            bodyBusy = true
+            let pixels = frame.capturedImage        // the picture only: ARKit stalls if frames are held on to
+            let turn = BodyPose.orientation(frame.camera.transform)
+            let res = frame.camera.imageResolution
+            bodyQueue.async {
+                let found = SnapBody.find(pixels, orientation: turn)
+                self.queue.async { self.bodyBusy = false }
+                DispatchQueue.main.async { self.body = found; self.aspect = res.height / max(res.width, 1) }
+            }
+        }
         if frame.timestamp - lastNote > 0.25 {
             lastNote = frame.timestamp
             let m = Self.mark(in: frame)
@@ -373,7 +465,7 @@ final class SnapCapture: NSObject, ObservableObject, ARSessionDelegate {
                     self.status = flat ? "mark found. Now put the phone on its tripod" : "found, but the mark isn't lying flat"
                     self.beeps.play(.near)
                 }
-                self.link?.report = ["marker": self.marker, "az": self.az, "dist": self.dist, "track": tr, "lidar": hasDepth]
+                self.link?.report = ["marker": self.marker, "az": self.az, "dist": self.dist, "track": tr, "lidar": hasDepth, "body": self.body.seen]
             }
         }
     }
@@ -505,6 +597,7 @@ struct SnapView: View {
     var body: some View {
         ZStack {
             SnapARView(capture: capture).ignoresSafeArea()
+            skeleton.ignoresSafeArea().allowsHitTesting(false)
             VStack(spacing: 10) {
                 checks
                 Spacer()
@@ -532,6 +625,32 @@ struct SnapView: View {
         .onChange(of: capture.finished) { _, id in if let id { store.send(id, look: look) } }
     }
 
+    /// Everyone connected sees the mark and the whole person.
+    private var ready: Bool {
+        link.connected && !others.isEmpty && capture.marker && capture.body.seen == "whole" && others.allSatisfy { $0.marker && $0.body == "whole" }
+    }
+
+    /// The stick figure over the camera view: green when the whole body is in the picture, orange when it is not.
+    private var skeleton: some View {
+        Canvas { ctx, size in
+            let j = capture.body.joints
+            guard !j.isEmpty else { return }
+            // the camera view fills the screen with the picture, cropping what doesn't fit
+            let h = max(size.height, size.width / capture.aspect), w = h * capture.aspect
+            func at(_ p: CGPoint) -> CGPoint { CGPoint(x: (p.x - 0.5) * w + size.width / 2, y: (p.y - 0.5) * h + size.height / 2) }
+            let colour: Color = capture.body.seen == "whole" ? .green : .orange
+            var lines = Path()
+            for (a, b) in SnapBody.bones {
+                if let p = j[a], let q = j[b] { lines.move(to: at(p)); lines.addLine(to: at(q)) }
+            }
+            ctx.stroke(lines, with: .color(colour), style: StrokeStyle(lineWidth: 5, lineCap: .round))
+            for p in j.values {
+                let c = at(p)
+                ctx.fill(Path(ellipseIn: CGRect(x: c.x - 5, y: c.y - 5, width: 10, height: 10)), with: .color(.white))
+            }
+        }
+    }
+
     private var checks: some View {
         VStack(alignment: .leading, spacing: 5) {
             check(link.connected, link.connected
@@ -540,11 +659,19 @@ struct SnapView: View {
             check(capture.marker, capture.marker
                   ? String(format: "mark found · %.2f m away · lens %.2f m up", capture.dist, capture.height) : "floor mark not found yet")
             check(capture.track == "normal", "tracking \(capture.track)" + (capture.lidar ? " · LiDAR" : " · no LiDAR on this phone"))
+            check(capture.body.seen == "whole", capture.body.seen == "whole" ? "whole body in the picture, head to feet"
+                  : capture.body.seen == "part" ? "body found, but \(capture.body.note)" : "nobody in the picture yet")
             if others.isEmpty { check(false, "no other phone yet") }
             ForEach(others) { p in
                 let apart = abs((p.az - capture.az + 540).truncatingRemainder(dividingBy: 360) - 180)
-                check(p.marker, "phone \(p.id.uppercased())" + (p.marker && capture.marker
-                      ? String(format: " · %.2f m away from the mark · %.0f° round from this one", p.dist, apart) : " · hasn't found the mark"))
+                let place = p.marker && capture.marker
+                    ? String(format: " · %.2f m away from the mark · %.0f° round from this one", p.dist, apart) : " · hasn't found the mark"
+                let sees = ["whole": " · whole body", "part": " · body cut off", "none": " · sees nobody"][p.body] ?? ""
+                check(p.marker && (p.body.isEmpty || p.body == "whole"), "phone \(p.id.uppercased())" + place + sees)
+            }
+            if !others.isEmpty {
+                check(ready, ready ? "READY: all \(others.count + 1) phones see the mark and the whole body" : "not ready yet")
+                    .font(.system(size: 15, weight: .heavy, design: .rounded))
             }
         }
         .font(.system(size: 13, weight: .semibold, design: .rounded))
@@ -572,7 +699,7 @@ struct SnapView: View {
                 typing = false
                 link.send(["op": "fire", "name": subject, "delay": 10])
             } label: {
-                Text(midSet ? "SNAP BOTH SIDES" : "SNAP FRONT + BACK").font(.system(size: 24, weight: .heavy, design: .rounded))
+                Text(midSet ? "SNAP BOTH SIDES" : link.shots < 2 ? "SNAP" : "SNAP FRONT + BACK").font(.system(size: 24, weight: .heavy, design: .rounded))
                     .frame(maxWidth: .infinity).padding(.vertical, 14)
                     .background(link.connected && capture.countdown == nil ? Color.green : Color.gray, in: RoundedRectangle(cornerRadius: 16))
             }
